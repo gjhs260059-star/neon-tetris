@@ -1,0 +1,5654 @@
+# -*- coding: utf-8 -*-
+"""
+NEON CYBERPUNK TETRIS v5.3 (Tkinter)
+----------------------------------
+[v2 기능 그대로 유지]
+  7-bag / NEXT 3개 / HOLD / 고스트 / 락 딜레이 / SRS 월킥 / 콤보 / B2B / 레벨 모드 ON·OFF
+  DAS / 줄 삭제 애니메이션 / 효과음 / TOP 5 기록 / 배경화면 / 조작키 설정 / 전체화면(F11)
+
+[v5 에서 추가된 기능]
+  1) 스프린트 모드 (40줄)       2) 입력 기반 리플레이 (0.5x~4x, 진행 바)
+  3) 상세 통계 + 누적 통계       4) 6종 테마 + 커스텀 테마 + 미리보기
+  5) 콤보 / 테트리스 / 퍼펙트 클리어 연출 (설정에서 ON·OFF)
+  6) T-스핀 / T-스핀 미니 정밀 판정 (표준 3코너 + SRS 5번째 킥 규칙)
+  7) 업적 25종 (진행률 / 영구 저장)
+  8) 배경 음악 + 효과음 확장 (볼륨 / ON·OFF, 외부 음악 파일 없어도 동작)
+  9) 멀티플레이 (로컬 네트워크 대전, 최대 40명): 방 만들기/찾기, 준비, 공격·방해줄·상쇄, 탈락/우승
+ 11) [v5.3] 통신 코드를 tetris_net.py 로 분리 + 온라인 대전 TLS 암호화(8883)
+ 10) [v5.2 추가] 대전 중 상대 화면 보기 (오른쪽 관전 패널, V 키 / 버튼으로 상대 바꾸기, 탈락 후에도 관전)
+
+[저장 파일 - 모두 이 파이썬 파일과 같은 폴더]
+  highscore.json / settings.json      : 기존 파일 그대로 (새 항목만 추가, 옛 파일도 읽힘)
+  statistics.json / achievements.json / sprint_records.json : 신규
+  replays/                           : 리플레이 (gzip, 최대 30개 자동 정리)
+  music/menu.wav|mp3, music/game.wav|mp3 : (선택) 직접 넣은 배경 음악. 없으면 내장 음악 사용
+"""
+
+import os
+import sys
+import io
+import json
+import gzip
+import math
+import time
+import wave
+import array
+import queue
+import socket
+import random
+import datetime
+import threading
+import subprocess
+import importlib
+import tempfile
+from functools import lru_cache
+import tkinter as tk
+from tkinter import filedialog, messagebox, colorchooser
+
+# ==========================================================
+# 1. 선택 라이브러리 (Pillow / winsound / winmm) - 없으면 해당 기능만 꺼짐
+# ==========================================================
+PIL_OK = False
+try:
+    from PIL import Image, ImageTk, ImageOps
+    PIL_OK = True
+except ImportError:
+    try:
+        print("[알림] Pillow가 없어 자동 설치를 시도합니다...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "Pillow"])
+        importlib.invalidate_caches()
+        from PIL import Image, ImageTk, ImageOps
+        PIL_OK = True
+    except Exception as e:
+        print(f"[경고] Pillow 설치 실패: {e}")
+
+# 통신 코드는 tetris_net.py 에 따로 있어요 (같은 폴더에 있어야 함)
+try:
+    import tetris_net as netmod
+    from tetris_net import NetworkManager, MAX_PLAYERS
+    netmod.VERSION = "5.3"          # 접속 버전 검사용 (게임 VERSION 과 같게 유지)
+    NET_OK = True
+except ImportError as _e:
+    print(f"[경고] tetris_net.py 를 불러올 수 없어요 (멀티플레이 사용 불가): {_e}")
+    NET_OK = False
+    MAX_PLAYERS = 40
+    NetworkManager = None
+
+if PIL_OK:
+    RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
+
+try:
+    import winsound
+    SOUND_OK = True
+except ImportError:
+    winsound = None
+    SOUND_OK = False
+
+WINMM = None
+if sys.platform == "win32":
+    try:
+        import ctypes
+        WINMM = ctypes.windll.winmm
+    except Exception:
+        WINMM = None
+
+# ==========================================================
+# 2. 설정값
+# ==========================================================
+VERSION = "5.3"                # 버전 표기 (멀티플레이는 같은 버전끼리만 접속 가능)
+WIDTH, HEIGHT = 10, 20
+BASE_CELL = 30                 # 창 모드 블록 크기(px)
+SPEED = 500                    # 클래식 모드 고정 속도(ms)
+MIN_SPEED = 60                 # 레벨업 모드 최소 속도(ms)
+SPEED_STEP = 45                # 레벨당 빨라지는 속도(ms)
+LINES_PER_LEVEL = 10           # 레벨업에 필요한 줄 수
+
+LOCK_DELAY = 500               # 바닥에 닿은 뒤 고정까지 대기(ms)
+MAX_LOCK_RESETS = 15           # 락 딜레이 초기화 최대 횟수
+DAS = 140                      # 좌우 키 길게 누를 때 반복 시작까지(ms)
+ARR = 35                       # 좌우 반복 간격(ms)
+SOFT_DELAY = 90                # 아래 키 반복 시작까지(ms)
+SOFT_ARR = 40                  # 아래 키 반복 간격(ms)
+CLEAR_FRAMES = 6               # 줄 삭제 깜빡임 횟수
+CLEAR_FRAME_MS = 55            # 깜빡임 간격(ms)
+CLEAR_TOTAL_MS = CLEAR_FRAMES * CLEAR_FRAME_MS
+NEXT_COUNT = 3                 # NEXT 미리보기 개수
+MAX_RECORDS = 5                # TOP 5 기록 개수
+
+SPRINT_LINES = 40              # 스프린트 목표 줄 수
+SPRINT_SPEED = SPEED           # 스프린트 낙하 속도(레벨과 무관, 고정)
+MAX_REPLAYS = 30               # 리플레이 보관 개수 (넘으면 오래된 것부터 삭제)
+MAX_REPLAY_EVENTS = 150000     # 리플레이 1개당 이벤트 상한 (용량 보호)
+MAX_HISTORY = 100              # 통계 최근 기록 보관 개수
+SPRINT_BEST_KEEP = 10
+SPRINT_RECENT_KEEP = 20
+
+if getattr(sys, "frozen", False):      # exe로 묶였을 때: 기록/설정을 exe 옆 폴더에 저장
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+HIGHSCORE_FILE = os.path.join(BASE_DIR, "highscore.json")
+SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
+STATS_FILE = os.path.join(BASE_DIR, "statistics.json")
+ACH_FILE = os.path.join(BASE_DIR, "achievements.json")
+SPRINT_FILE = os.path.join(BASE_DIR, "sprint_records.json")
+REPLAY_DIR = os.path.join(BASE_DIR, "replays")
+MUSIC_DIR = os.path.join(BASE_DIR, "music")
+AUDIO_CACHE_DIR = os.path.join(BASE_DIR, "audio_cache")
+
+FONT = "Malgun Gothic"
+
+# SRS 표준 블록 모양 (I=4x4, O=2x2, 나머지=3x3) 순서: I J L O S T Z
+SHAPES = [
+    [[0, 0, 0, 0], [1, 1, 1, 1], [0, 0, 0, 0], [0, 0, 0, 0]],
+    [[1, 0, 0], [1, 1, 1], [0, 0, 0]],
+    [[0, 0, 1], [1, 1, 1], [0, 0, 0]],
+    [[1, 1], [1, 1]],
+    [[0, 1, 1], [1, 1, 0], [0, 0, 0]],
+    [[0, 1, 0], [1, 1, 1], [0, 0, 0]],
+    [[1, 1, 0], [0, 1, 1], [0, 0, 0]],
+]
+PIECE_NAMES = ["I", "J", "L", "O", "S", "T", "Z"]
+
+
+def trim(shape):
+    """빈 행/열을 잘라낸 모양 (NEXT/HOLD 미니 캔버스용)"""
+    rows = [r for r in shape if any(r)]
+    cols = [c for c in range(len(shape[0])) if any(r[c] for r in shape)]
+    return [[r[c] for c in cols] for r in rows]
+
+
+TIGHT = [trim(s) for s in SHAPES]
+
+# SRS 월킥 테이블: (현재 회전, 목표 회전) -> [(dx, dy)...]  (dy는 위쪽이 +)
+JLSTZ_KICKS = {
+    (0, 1): [(0, 0), (-1, 0), (-1, 1), (0, -2), (-1, -2)],
+    (1, 0): [(0, 0), (1, 0), (1, -1), (0, 2), (1, 2)],
+    (1, 2): [(0, 0), (1, 0), (1, -1), (0, 2), (1, 2)],
+    (2, 1): [(0, 0), (-1, 0), (-1, 1), (0, -2), (-1, -2)],
+    (2, 3): [(0, 0), (1, 0), (1, 1), (0, -2), (1, -2)],
+    (3, 2): [(0, 0), (-1, 0), (-1, -1), (0, 2), (-1, 2)],
+    (3, 0): [(0, 0), (-1, 0), (-1, -1), (0, 2), (-1, 2)],
+    (0, 3): [(0, 0), (1, 0), (1, 1), (0, -2), (1, -2)],
+}
+I_KICKS = {
+    (0, 1): [(0, 0), (-2, 0), (1, 0), (-2, -1), (1, 2)],
+    (1, 0): [(0, 0), (2, 0), (-1, 0), (2, 1), (-1, -2)],
+    (1, 2): [(0, 0), (-1, 0), (2, 0), (-1, 2), (2, -1)],
+    (2, 1): [(0, 0), (1, 0), (-2, 0), (1, -2), (-2, 1)],
+    (2, 3): [(0, 0), (2, 0), (-1, 0), (2, 1), (-1, -2)],
+    (3, 2): [(0, 0), (-2, 0), (1, 0), (-2, -1), (1, 2)],
+    (3, 0): [(0, 0), (1, 0), (-2, 0), (1, -2), (-2, 1)],
+    (0, 3): [(0, 0), (-1, 0), (2, 0), (-1, 2), (2, -1)],
+}
+
+DEFAULT_KEYS = {
+    "왼쪽 이동": "a",
+    "오른쪽 이동": "d",
+    "아래 이동": "s",
+    "시계 회전": "w",
+    "반시계 회전": "q",
+    "즉시 낙하": "space",
+    "홀드": "c",             # Shift 키도 항상 홀드로 동작
+    "일시정지": "p"
+}
+
+# 감도 기본값 / 조절 범위 (ms) - 설정 > 감도 조절에서 변경
+DEFAULT_SENS = {"das": DAS, "arr": ARR, "soft_delay": SOFT_DELAY, "soft_arr": SOFT_ARR}
+SENS_RANGE = {"das": (40, 400), "arr": (5, 150), "soft_delay": (20, 300), "soft_arr": (5, 150)}
+
+# 키를 꾹 눌렀을 때 반복되는 동작 -> (시작 지연, 반복 간격)  (감도 설정에 따라 제자리 갱신됨)
+REPEAT = {
+    "왼쪽 이동": (DAS, ARR),
+    "오른쪽 이동": (DAS, ARR),
+    "아래 이동": (SOFT_DELAY, SOFT_ARR),
+}
+
+# 효과음 (주파수Hz, 길이ms)  - 기존 효과음은 그대로, 아래쪽이 신규
+SOUNDS = {
+    "rotate": [(900, 25)],
+    "lock": [(180, 55)],
+    "hold": [(600, 40), (800, 40)],
+    "clear": [(700, 60), (900, 60)],
+    "tetris": [(600, 70), (800, 70), (1000, 70), (1300, 120)],
+    "levelup": [(800, 80), (1000, 80), (1200, 130)],
+    "gameover": [(400, 150), (300, 150), (200, 300)],
+    # --- 신규 ---
+    "tspin": [(1000, 60), (1250, 60), (1500, 110)],
+    "pc": [(523, 90), (659, 90), (784, 90), (1047, 90), (1319, 90), (1568, 260)],
+    "record": [(784, 90), (988, 90), (1175, 90), (1568, 140), (1319, 90), (1568, 300)],
+    "achieve": [(1319, 70), (1568, 70), (2093, 160)],
+    "attack": [(900, 40), (1200, 70)],
+    "garbage": [(220, 70), (160, 110)],
+}
+# 겹쳐 재생될 때 중요한 소리가 짧은 소리에 끊기지 않도록 우선순위 사용
+SOUND_PRIO = {
+    "rotate": 1, "lock": 1, "hold": 1, "combo": 2, "clear": 3, "achieve": 3,
+    "tspin": 4, "tetris": 4, "levelup": 4, "pc": 5, "record": 5, "gameover": 5,
+    "attack": 2, "garbage": 3,
+}
+
+# 리플레이 이벤트 코드
+EV_LEFT, EV_RIGHT, EV_SOFT, EV_CW, EV_CCW, EV_HARD, EV_HOLD, EV_GRAV, EV_LOCK = range(9)
+
+
+# ==========================================================
+# 3. 색상 / 시간 / JSON 도우미
+# ==========================================================
+@lru_cache(maxsize=8192)
+def mix(c1, c2, t):
+    """두 색을 섞기 (t=0 → c1, t=1 → c2) - 글로우 색 계산용"""
+    a, b = c1.lstrip("#"), c2.lstrip("#")
+    r = [int(int(a[i:i + 2], 16) * (1 - t) + int(b[i:i + 2], 16) * t)
+         for i in (0, 2, 4)]
+    return f"#{r[0]:02x}{r[1]:02x}{r[2]:02x}"
+
+
+def lighten(color, amount=0.45):
+    return mix(color, "#FFFFFF", amount)
+
+
+def darken(color, amount=0.4):
+    return mix(color, "#000000", amount)
+
+
+def norm_color(c, default="#FFFFFF"):
+    """'#rrggbb' 형식만 허용 (아니면 기본값)"""
+    if isinstance(c, str) and len(c) == 7 and c[0] == "#":
+        try:
+            int(c[1:], 16)
+            return c.upper()
+        except ValueError:
+            pass
+    return default
+
+
+def fmt_time(ms):
+    """밀리초 → m:ss.cc"""
+    if ms is None:
+        return "--:--.--"
+    cs = max(0, int(ms)) // 10
+    return f"{cs // 6000}:{(cs % 6000) / 100:05.2f}"
+
+
+def fmt_dur(ms):
+    """밀리초 → 사람이 읽기 쉬운 길이 (1시간 2분 3초)"""
+    s = max(0, int(ms)) // 1000
+    h, m, s = s // 3600, (s % 3600) // 60, s % 60
+    if h:
+        return f"{h}시간 {m}분 {s}초"
+    if m:
+        return f"{m}분 {s}초"
+    return f"{s}초"
+
+
+def read_json(path, default=None):
+    """JSON 읽기. 없으면 default, 손상됐으면 원본을 .corrupt 로 보존하고 default"""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except Exception as e:
+        print(f"[경고] {os.path.basename(path)} 를 읽을 수 없어 기본값을 사용합니다: {e}")
+        try:
+            os.replace(path, path + ".corrupt")
+        except Exception:
+            pass
+        return default
+
+
+def write_json(path, data):
+    """임시 파일에 쓴 뒤 교체 (저장 도중 오류가 나도 기존 파일이 깨지지 않음)"""
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        print(f"[경고] {os.path.basename(path)} 저장 실패: {e}")
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        return False
+
+
+# ==========================================================
+# 4. 테마 (색상 + 블록 스타일)
+# ==========================================================
+# style: neon / arcade / minimal / crystal / metal / pastel
+# glow: 바깥 글로우 세기(0~1), gloss: 광택 세기(0~1)
+THEMES = {
+    "네온 사이버펑크": {
+        "style": "neon", "glow": 1.0, "gloss": 0.55,
+        "C_BG": "#0F1016", "C_PANEL": "#14151F", "C_BTN": "#1C1E2E",
+        "C_GRID": "#1E2030", "C_GRID_IMG": "#4A4F73", "C_TEXT": "#E6E6FF",
+        "C_CYAN": "#00F5FF", "C_PINK": "#FF2E97",
+        "COLORS": ["#00F5FF", "#4D7CFF", "#FF9100", "#FFEA00",
+                   "#39FF14", "#BF5FFF", "#FF2E63"],
+    },
+    "클래식 아케이드": {
+        "style": "arcade", "glow": 0.0, "gloss": 0.5,
+        "C_BG": "#000000", "C_PANEL": "#101010", "C_BTN": "#222222",
+        "C_GRID": "#2A2A2A", "C_GRID_IMG": "#666666", "C_TEXT": "#FFFFFF",
+        "C_CYAN": "#FFD400", "C_PINK": "#FF3B30",
+        "COLORS": ["#00E5FF", "#2F4BFF", "#FF9F0A", "#FFE600",
+                   "#2EDB2E", "#B14AED", "#FF3030"],
+    },
+    "미니멀 다크": {
+        "style": "minimal", "glow": 0.0, "gloss": 0.0,
+        "C_BG": "#141414", "C_PANEL": "#1C1C1C", "C_BTN": "#272727",
+        "C_GRID": "#202020", "C_GRID_IMG": "#555555", "C_TEXT": "#D0D0D0",
+        "C_CYAN": "#8AA4B8", "C_PINK": "#B89A8A",
+        "COLORS": ["#6FA8B5", "#6B7FA3", "#B58E6B", "#BDB07A",
+                   "#7FA67F", "#9A80AD", "#B27273"],
+    },
+    "크리스털": {
+        "style": "crystal", "glow": 0.45, "gloss": 0.9,
+        "C_BG": "#0A1628", "C_PANEL": "#102340", "C_BTN": "#173258",
+        "C_GRID": "#17294A", "C_GRID_IMG": "#4D6A99", "C_TEXT": "#E8F4FF",
+        "C_CYAN": "#8EF3FF", "C_PINK": "#FF9ECF",
+        "COLORS": ["#7DF9FF", "#6C8BFF", "#FFC46B", "#FFF59A",
+                   "#8DFFB0", "#D6A6FF", "#FF8FA8"],
+    },
+    "메탈릭": {
+        "style": "metal", "glow": 0.0, "gloss": 0.8,
+        "C_BG": "#1F2229", "C_PANEL": "#2A2E38", "C_BTN": "#383D4A",
+        "C_GRID": "#2F3440", "C_GRID_IMG": "#69708A", "C_TEXT": "#E6EAF0",
+        "C_CYAN": "#B8C4D6", "C_PINK": "#E8A24A",
+        "COLORS": ["#9FB4C7", "#6F8FB8", "#C98B4A", "#D9C27A",
+                   "#7FA58C", "#9C86B5", "#B85C5C"],
+    },
+    "파스텔": {
+        "style": "pastel", "glow": 0.0, "gloss": 0.6,
+        "C_BG": "#FFF8F3", "C_PANEL": "#F3E6EC", "C_BTN": "#FBDDE8",
+        "C_GRID": "#EADCD6", "C_GRID_IMG": "#B8A9B0", "C_TEXT": "#5B4B5E",
+        "C_CYAN": "#2F9C86", "C_PINK": "#D6477F",
+        "COLORS": ["#9ADCF5", "#A9B7F5", "#F7C6A3", "#FBE8A0",
+                   "#B5EAC0", "#D4B5F0", "#F5A9B8"],
+    },
+}
+THEME_ORDER = list(THEMES.keys())
+CUSTOM_NAME = "커스텀"
+DEFAULT_THEME = "네온 사이버펑크"
+GARBAGE_COLOR = "#777777"
+
+
+def default_custom_theme():
+    return {"base": DEFAULT_THEME, "colors": list(THEMES[DEFAULT_THEME]["COLORS"])}
+
+
+def sanitize_custom(data):
+    """settings.json 의 custom_theme 검증 (잘못된 값은 기본값으로)"""
+    base = default_custom_theme()
+    if not isinstance(data, dict):
+        return base
+    if data.get("base") in THEMES:
+        base["base"] = data["base"]
+    cols = data.get("colors")
+    if isinstance(cols, list) and len(cols) == 7:
+        base["colors"] = [norm_color(c, d) for c, d in
+                          zip(cols, THEMES[base["base"]]["COLORS"])]
+    return base
+
+
+def build_theme(name, custom):
+    """테마 이름 → 실제 테마 dict (커스텀은 기본 테마 UI + 사용자 블록 색)"""
+    if name == CUSTOM_NAME:
+        c = sanitize_custom(custom)
+        th = dict(THEMES[c["base"]])
+        th["COLORS"] = list(c["colors"])
+        return th
+    return dict(THEMES.get(name, THEMES[DEFAULT_THEME]))
+
+
+def cell_color(th, v):
+    """보드 칸 값(1~7=블록 종류, 8=방해줄) → 테마 색"""
+    if v == 8:
+        return GARBAGE_COLOR
+    return th["COLORS"][(v - 1) % 7]
+
+
+# ==========================================================
+# 5. 블록 그리기 (테마별 스타일)
+# ==========================================================
+def draw_cell(cv, x1, y1, x2, y2, color, th):
+    """한 칸을 테마 스타일로 그린다 (네온 스타일은 v2 와 동일한 모양)"""
+    style = th.get("style", "neon")
+    c = x2 - x1
+    bg = th["C_BG"]
+    glow = th.get("glow", 0)
+    gloss = th.get("gloss", 0.5)
+
+    if glow > 0:     # 바깥 글로우 (네온 / 크리스털)
+        cv.create_rectangle(x1 - 1, y1 - 1, x2 + 1, y2 + 1,
+                            outline=mix(color, bg, 1 - 0.35 * glow), width=2)
+
+    if style == "arcade":
+        b = max(2, int(c * 0.14))
+        cv.create_rectangle(x1, y1, x2, y2, fill=darken(color, 0.5), outline="#000000")
+        cv.create_rectangle(x1 + 1, y1 + 1, x2 - 1, y1 + b,
+                            fill=lighten(color, 0.55), outline="")
+        cv.create_rectangle(x1 + 1, y1 + 1, x1 + b, y2 - 1,
+                            fill=lighten(color, 0.35), outline="")
+        cv.create_rectangle(x1 + 1, y2 - b, x2 - 1, y2 - 1,
+                            fill=darken(color, 0.45), outline="")
+        cv.create_rectangle(x2 - b, y1 + 1, x2 - 1, y2 - 1,
+                            fill=darken(color, 0.3), outline="")
+        cv.create_rectangle(x1 + b, y1 + b, x2 - b, y2 - b, fill=color, outline="")
+    elif style == "minimal":
+        cv.create_rectangle(x1 + 1, y1 + 1, x2 - 1, y2 - 1,
+                            fill=color, outline=mix(color, bg, 0.35))
+    elif style == "crystal":
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        cv.create_rectangle(x1, y1, x2, y2, fill=color, outline=lighten(color, 0.6))
+        cv.create_polygon(x1, y1, x2, y1, cx, cy,
+                          fill=lighten(color, 0.30 + 0.30 * gloss), outline="")
+        cv.create_polygon(x1, y1, cx, cy, x1, y2,
+                          fill=lighten(color, 0.12 + 0.18 * gloss), outline="")
+        cv.create_polygon(x2, y1, x2, y2, cx, cy, fill=darken(color, 0.15), outline="")
+        cv.create_polygon(x1, y2, x2, y2, cx, cy, fill=darken(color, 0.30), outline="")
+        r = max(2, c * 0.12)
+        cv.create_polygon(cx, cy - r * 1.6, cx + r, cy, cx, cy + r * 1.6, cx - r, cy,
+                          fill=lighten(color, 0.8), outline="")
+    elif style == "metal":
+        h = y2 - y1
+        cv.create_rectangle(x1, y1, x2, y2, fill=darken(color, 0.35),
+                            outline=darken(color, 0.5))
+        cv.create_rectangle(x1 + 1, y1 + 1, x2 - 1, y1 + h * 0.33,
+                            fill=lighten(color, 0.1 + 0.4 * gloss), outline="")
+        cv.create_rectangle(x1 + 1, y1 + h * 0.33, x2 - 1, y1 + h * 0.66,
+                            fill=color, outline="")
+        cv.create_rectangle(x1 + 1, y1 + h * 0.66, x2 - 1, y2 - 1,
+                            fill=darken(color, 0.2), outline="")
+        cv.create_line(x1 + 2, y1 + 2, x2 - 2, y1 + 2, fill=lighten(color, 0.85))
+        cv.create_line(x1 + 2, y1 + 2, x1 + 2, y2 - 2, fill=lighten(color, 0.6))
+    elif style == "pastel":
+        r = max(3, c * 0.28)
+        pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+               x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+        cv.create_polygon(pts, smooth=True, fill=color, outline=darken(color, 0.12))
+        cv.create_oval(x1 + c * 0.2, y1 + c * 0.15, x1 + c * 0.45, y1 + c * 0.35,
+                       fill=lighten(color, 0.4 + 0.3 * gloss), outline="")
+    else:   # neon (v2 기본 모양)
+        inset = max(3, c // 8)
+        cv.create_rectangle(x1, y1, x2, y2, fill=color, outline=lighten(color, 0.55))
+        cv.create_rectangle(x1 + inset, y1 + inset, x2 - inset, y2 - inset,
+                            outline=lighten(color, 0.3))
+
+
+def draw_board(cv, core, cell, th, bg_photo=None, anim=None):
+    """보드(배경/격자/쌓인 블록/줄 삭제 깜빡임/고스트/현재 블록) 그리기.
+    라이브 게임과 리플레이가 같은 함수를 쓴다.  anim = (지워질 줄들, 단계)"""
+    c = cell
+    if bg_photo:
+        cv.create_image(0, 0, image=bg_photo, anchor="nw")
+    gcol = th.get("C_GRID_IMG", "#4A4F73") if bg_photo else th["C_GRID"]
+    for i in range(1, WIDTH):
+        cv.create_line(i * c, 0, i * c, HEIGHT * c, fill=gcol)
+    for j in range(1, HEIGHT):
+        cv.create_line(0, j * c, WIDTH * c, j * c, fill=gcol)
+
+    for y, row in enumerate(core.board):
+        for x, v in enumerate(row):
+            if v:
+                draw_cell(cv, x * c + 1, y * c + 1, (x + 1) * c - 1, (y + 1) * c - 1,
+                          cell_color(th, v), th)
+
+    if anim:
+        rows, step = anim
+        flash = "#FFFFFF" if step % 2 else th["C_CYAN"]
+        for y in rows:
+            for x in range(WIDTH):
+                cv.create_rectangle(x * c + 1, y * c + 1, (x + 1) * c - 1,
+                                    (y + 1) * c - 1, fill=flash, outline="")
+
+    if core.active and not core.game_over:
+        color = th["COLORS"][core.piece_index]
+        gy = core.ghost_y()
+        if gy != core.y and getattr(core, "show_ghost", True):
+            for r, row in enumerate(core.shape):
+                for col, cellv in enumerate(row):
+                    if cellv and gy + r >= 0:
+                        gx1 = (core.x + col) * c + 2
+                        gy1 = (gy + r) * c + 2
+                        cv.create_rectangle(gx1, gy1, gx1 + c - 4, gy1 + c - 4,
+                                            outline=color, width=2, dash=(3, 3))
+        for r, row in enumerate(core.shape):
+            for col, cellv in enumerate(row):
+                if cellv and core.y + r >= 0:
+                    x, y = core.x + col, core.y + r
+                    draw_cell(cv, x * c + 1, y * c + 1, (x + 1) * c - 1,
+                              (y + 1) * c - 1, color, th)
+
+
+def draw_mini_piece(cv, index, w, h, y0, bs, th, dim=False):
+    """NEXT / HOLD 미니 블록"""
+    shape = TIGHT[index]
+    color = "#444455" if dim else th["COLORS"][index]
+    ox = (w - len(shape[0]) * bs) // 2
+    oy = y0 + (h - len(shape) * bs) // 2
+    for r, row in enumerate(shape):
+        for c, v in enumerate(row):
+            if v:
+                x1, y1 = ox + c * bs, oy + r * bs
+                draw_cell(cv, x1, y1, x1 + bs - 2, y1 + bs - 2, color, th)
+
+
+# ==========================================================
+# 6. 게임 핵심 로직 (화면/타이머와 분리 → 리플레이와 테스트에 같은 코드 사용)
+# ==========================================================
+FRONT_CORNERS = {                      # T 블록이 가리키는 쪽의 두 모서리
+    0: ((0, 0), (2, 0)),
+    1: ((2, 0), (2, 2)),
+    2: ((0, 2), (2, 2)),
+    3: ((0, 0), (0, 2)),
+}
+TSPIN_SCORE = (0, 800, 1200, 1600)     # T-스핀 싱글/더블/트리플
+TSPIN_MINI_SCORE = (0, 200, 400, 400)  # T-스핀 미니 싱글/더블
+LINE_SCORE = (0, 100, 300, 500, 800)
+PC_BONUS = (0, 800, 1200, 1800, 2000)  # 퍼펙트 클리어 보너스(지운 줄 수별)
+ATTACK_LINES = (0, 0, 1, 2, 4)         # 멀티플레이: 지운 줄 수별 공격력
+COMBO_ATTACK = (0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5)   # 콤보 보너스 공격력
+MAX_GARBAGE_PER_LOCK = 8               # 한 번 고정될 때 올라오는 방해줄 상한
+
+# 멀티플레이 공격 규칙 (방장이 정해 모든 참가자에게 똑같이 적용). 기본값 = 위 상수와 동일
+DEFAULT_RULES = {"attack": [0, 1, 2, 4], "tspin_mult": 2, "b2b": 1,
+                 "combo_pct": 100, "pc": 10, "max_garbage": MAX_GARBAGE_PER_LOCK}
+RULE_PRESETS = {
+    "기본": DEFAULT_RULES,
+    "뉴비": {"attack": [0, 1, 1, 2], "tspin_mult": 1, "b2b": 0,
+             "combo_pct": 50, "pc": 5, "max_garbage": 4},
+    "하드코어": {"attack": [1, 2, 4, 8], "tspin_mult": 3, "b2b": 2,
+                 "combo_pct": 150, "pc": 15, "max_garbage": 12},
+    "콤보 중심": {"attack": [0, 1, 2, 3], "tspin_mult": 2, "b2b": 1,
+                  "combo_pct": 250, "pc": 10, "max_garbage": 8},
+}
+RULE_LIMITS = {"attack": (0, 20), "tspin_mult": (0, 6), "b2b": (0, 10),
+               "combo_pct": (0, 500), "pc": (0, 40), "max_garbage": (1, 20)}
+
+
+LIMIT_KEYS = [("no_tspin", "T-스핀 금지"), ("no_hold", "홀드 금지"), ("no_ghost", "고스트 숨김")]
+
+
+def sanitize_limits(data):
+    """{닉네임: {제약: True}} 검증 (모르는 제약/빈 항목은 버림)"""
+    out = {}
+    if isinstance(data, dict):
+        for nick, d in data.items():
+            if isinstance(d, dict):
+                lim = {k: True for k, _ in LIMIT_KEYS if d.get(k)}
+                if lim:
+                    out[str(nick)[:20]] = lim
+    return out
+
+
+def rules_text(r):
+    a = r["attack"]
+    return (f"싱글 {a[0]} / 더블 {a[1]} / 트리플 {a[2]} / 테트리스 {a[3]} · T-스핀 ×{r['tspin_mult']} · "
+            f"B2B +{r['b2b']} · 콤보 {r['combo_pct']}% · 퍼펙트 +{r['pc']} · 방해줄 상한 {r['max_garbage']}")
+
+
+def sanitize_rules(data):
+    """공격 규칙 검증 (잘못된 값은 기본값, 범위 밖은 범위 안으로)"""
+    out = {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULT_RULES.items()}
+    if not isinstance(data, dict):
+        return out
+
+    def num(v, lim, default):
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return max(lim[0], min(lim[1], int(v)))
+        return default
+    att = data.get("attack")
+    if isinstance(att, list) and len(att) == 4:
+        out["attack"] = [num(a, RULE_LIMITS["attack"], d) for a, d in zip(att, out["attack"])]
+    for k in ("tspin_mult", "b2b", "combo_pct", "pc", "max_garbage"):
+        out[k] = num(data.get(k), RULE_LIMITS[k], out[k])
+    return out
+
+
+def new_stats():
+    return {
+        "singles": 0, "doubles": 0, "triples": 0, "tetrises": 0,
+        "tspin": 0, "tspin_mini": 0, "tspin_zero": 0,
+        "tspin_single": 0, "tspin_double": 0, "tspin_triple": 0,
+        "max_combo": 0, "max_b2b": 0,
+        "soft_drops": 0, "hard_drops": 0, "drop_dist": 0,
+        "pcs": 0, "actions": 0, "attack": 0, "pieces": [0] * 7,
+    }
+
+
+class GameCore:
+    """보드 / 블록 / 점수 규칙만 담당. tkinter 도 타이머도 모른다.
+    라이브 게임과 리플레이가 각자 인스턴스를 만들어 쓰므로 서로 데이터가 섞이지 않는다."""
+
+    def __init__(self, seed=None, level_mode=True, sprint_target=0, rules=None, limits=None):
+        self.rules = sanitize_rules(rules)
+        self.limits = {k: True for k, _ in LIMIT_KEYS if isinstance(limits, dict) and limits.get(k)}
+        self.show_ghost = not self.limits.get("no_ghost")
+        self.seed = seed if seed is not None else random.getrandbits(32)
+        self.rng = random.Random(self.seed)         # 7-bag 전용 난수 (재현 가능)
+        self.level_mode = level_mode
+        self.sprint_target = sprint_target          # 0이면 스프린트 아님
+
+        self.board = [[0] * WIDTH for _ in range(HEIGHT)]
+        self.score = 0
+        self.lines = 0
+        self.combo = -1
+        self.b2b = False
+        self.b2b_streak = 0
+        self.stats = new_stats()
+        self.incoming = 0            # 멀티플레이: 상대가 보낸, 아직 올라오지 않은 방해줄
+        self.garbage_rng = random.Random(self.seed ^ 0x9E3779B9)
+
+        self.hold_index = None
+        self.hold_used = False
+        self.queue = []
+        self.bag = []
+
+        self.game_over = False
+        self.finished = False        # 스프린트 목표 달성
+        self.awaiting = None         # 줄 삭제 연출 대기 중인 lock 정보
+        self.active = False
+        self.piece_index = 0
+        self.rot = 0
+        self.shape = SHAPES[0]
+        self.x = 0
+        self.y = 0
+        self.lock_resets = 0
+        self.last_rotate = False
+        self.last_kick = -1
+
+        self.refill_queue()
+        self.new_piece()
+
+    # ---------------- 레벨 / 블록 생성 ----------------
+    def current_level(self):
+        if not self.level_mode:
+            return 1
+        return self.lines // LINES_PER_LEVEL + 1
+
+    def refill_queue(self):
+        """7종을 한 세트로 섞어 뽑기 → 같은 블록이 연속으로 덜 나옴"""
+        while len(self.queue) < NEXT_COUNT + 1:
+            if not self.bag:
+                self.bag = list(range(len(SHAPES)))
+                self.rng.shuffle(self.bag)
+            self.queue.append(self.bag.pop())
+
+    def spawn(self, index):
+        self.piece_index = index
+        self.rot = 0
+        self.shape = [row[:] for row in SHAPES[index]]
+        self.x = (WIDTH - len(self.shape[0])) // 2
+        self.y = -1 if index == 0 else 0
+        self.active = True
+        self.lock_resets = 0
+        self.last_rotate = False
+        self.last_kick = -1
+        if self.collides(self.x, self.y, self.shape):
+            self.game_over = True
+            self.active = False
+
+    def new_piece(self):
+        self.hold_used = False
+        index = self.queue.pop(0)
+        self.refill_queue()
+        self.spawn(index)
+
+    def hold(self):
+        """현재 블록 저장/교체 (블록당 1회)"""
+        if self.limits.get("no_hold") or self.hold_used or not self.active \
+                or self.game_over or self.awaiting:
+            return False
+        if self.hold_index is None:
+            self.hold_index = self.piece_index
+            self.new_piece()
+        else:
+            saved = self.hold_index
+            self.hold_index = self.piece_index
+            self.spawn(saved)
+        self.hold_used = True
+        return True
+
+    # ---------------- 충돌 / 이동 / 회전 ----------------
+    def collides(self, x, y, shape):
+        for r, row in enumerate(shape):
+            for c, cell in enumerate(row):
+                if cell:
+                    nx, ny = x + c, y + r
+                    if nx < 0 or nx >= WIDTH or ny >= HEIGHT:
+                        return True
+                    if ny >= 0 and self.board[ny][nx]:
+                        return True
+        return False
+
+    def ghost_y(self):
+        gy = self.y
+        while not self.collides(self.x, gy + 1, self.shape):
+            gy += 1
+        return gy
+
+    def _ready(self):
+        return self.active and not self.game_over and not self.awaiting
+
+    def move(self, dx, dy):
+        if not self._ready() or self.collides(self.x + dx, self.y + dy, self.shape):
+            return False
+        self.x += dx
+        self.y += dy
+        self.last_rotate = False
+        return True
+
+    def soft_drop(self):
+        if self.move(0, 1):
+            self.score += 1
+            self.stats["soft_drops"] += 1
+            self.stats["drop_dist"] += 1
+            return True
+        return False
+
+    def gravity_step(self):
+        """자동 낙하 한 칸 (점수 없음)"""
+        return self.move(0, 1)
+
+    def rotate(self, direction):
+        """SRS 회전 (direction: +1 시계, -1 반시계) + 월킥. 몇 번째 킥을 썼는지 기록"""
+        if not self._ready() or self.piece_index == 3:      # O 블록은 회전 없음
+            return False
+        if direction > 0:
+            rotated = [list(r) for r in zip(*self.shape[::-1])]
+        else:
+            rotated = [list(r) for r in zip(*self.shape)][::-1]
+        new_rot = (self.rot + direction) % 4
+        table = I_KICKS if self.piece_index == 0 else JLSTZ_KICKS
+        for i, (kx, ky) in enumerate(table[(self.rot, new_rot)]):
+            nx, ny = self.x + kx, self.y - ky
+            if not self.collides(nx, ny, rotated):
+                self.x, self.y = nx, ny
+                self.shape = rotated
+                self.rot = new_rot
+                self.last_rotate = True
+                self.last_kick = i
+                return True
+        return False
+
+    def hard_drop(self):
+        if not self._ready():
+            return None
+        dist = 0
+        while not self.collides(self.x, self.y + 1, self.shape):
+            self.y += 1
+            dist += 1
+        if dist:
+            self.score += 2 * dist
+            self.last_rotate = False
+        self.stats["hard_drops"] += 1
+        self.stats["drop_dist"] += dist
+        return self.lock()
+
+    # ---------------- T-스핀 판정 ----------------
+    def _blocked(self, x, y):
+        return (x < 0 or x >= WIDTH or y >= HEIGHT
+                or (y >= 0 and self.board[y][x] != 0))
+
+    def detect_tspin(self):
+        """반환: 0=없음, 1=T-스핀 미니, 2=T-스핀
+        표준 규칙: 마지막 동작이 회전 + 3x3 모서리 3곳 이상 막힘.
+        T 가 가리키는 쪽 모서리 2곳이 모두 막혔거나, SRS 5번째 킥(1x2 이동)이면 정식 T-스핀,
+        아니면 미니."""
+        if self.limits.get("no_tspin") or self.piece_index != 5 or not self.last_rotate:
+            return 0
+        filled = sum(1 for cx, cy in ((0, 0), (2, 0), (0, 2), (2, 2))
+                     if self._blocked(self.x + cx, self.y + cy))
+        if filled < 3:
+            return 0
+        front = all(self._blocked(self.x + cx, self.y + cy)
+                    for cx, cy in FRONT_CORNERS[self.rot])
+        return 2 if (front or self.last_kick == 4) else 1
+
+    # ---------------- 고정 / 줄 삭제 / 점수 ----------------
+    def lock(self):
+        """현재 블록을 보드에 고정. 지워질 줄이 있으면 resolve() 를 부를 때까지 대기.
+        반환 dict: rows(지워질 줄), tspin, lockout, outcome(지울 줄이 없을 때 즉시 결과)"""
+        if not self.active or self.game_over or self.awaiting:
+            return None
+        tspin = self.detect_tspin()
+        lockout = False
+        for r, row in enumerate(self.shape):
+            for c, cell in enumerate(row):
+                if cell:
+                    nx, ny = self.x + c, self.y + r
+                    if ny < 0:
+                        lockout = True
+                    else:
+                        self.board[ny][nx] = self.piece_index + 1
+        self.stats["pieces"][self.piece_index] += 1
+        self.active = False
+
+        if lockout:                      # 화면 위로 쌓이면 게임 오버
+            self.game_over = True
+            return {"rows": [], "tspin": tspin, "lockout": True, "outcome": None}
+
+        full = [i for i, row in enumerate(self.board) if all(row)]
+        info = {"rows": full, "tspin": tspin, "lockout": False, "outcome": None}
+        if full:
+            self.awaiting = info
+        else:
+            info["outcome"] = self._score(info)
+        return info
+
+    def resolve(self):
+        """줄 삭제 연출이 끝난 뒤 호출: 줄 제거 + 점수 + 다음 블록"""
+        info = self.awaiting
+        if info is None:
+            return None
+        self.awaiting = None
+        rows = set(info["rows"])
+        keep = [row for i, row in enumerate(self.board) if i not in rows]
+        self.board = [[0] * WIDTH for _ in rows] + keep
+        info["outcome"] = self._score(info)
+        return info["outcome"]
+
+    def push_garbage(self, n):
+        """아래에서 방해줄 n줄을 올림 (빈 칸 1곳, 위로 넘치면 게임 오버)"""
+        for _ in range(n):
+            if any(self.board[0]):
+                self.game_over = True
+            gap = self.garbage_rng.randrange(WIDTH)
+            row = [8] * WIDTH
+            row[gap] = 0
+            self.board = self.board[1:] + [row]
+
+    def _score(self, info):
+        """점수 계산: 줄 수 / T-스핀 / B2B / 콤보 / 퍼펙트 클리어 / 레벨 배율 (v2 규칙 유지)"""
+        cleared = len(info["rows"])
+        tspin = info["tspin"]
+        st = self.stats
+        level = self.current_level()
+        msgs = []
+        gained = 0
+        b2b_hit = False
+        pc = False
+
+        if cleared:
+            if tspin == 2:
+                gained = TSPIN_SCORE[min(cleared, 3)]
+                msgs.append("T-SPIN " + ("", "SINGLE", "DOUBLE", "TRIPLE")[min(cleared, 3)])
+                st["tspin"] += 1
+                st[("", "tspin_single", "tspin_double", "tspin_triple")[min(cleared, 3)]] += 1
+            elif tspin == 1:
+                gained = TSPIN_MINI_SCORE[min(cleared, 3)]
+                msgs.append("T-SPIN MINI" + ("", " SINGLE", " DOUBLE", "")[min(cleared, 3)])
+                st["tspin_mini"] += 1
+            else:
+                gained = LINE_SCORE[cleared]
+                if cleared == 4:
+                    msgs.append("TETRIS")
+
+            st[("", "singles", "doubles", "triples", "tetrises")[cleared]] += 1
+
+            difficult = tspin > 0 or cleared == 4
+            if difficult and self.b2b:
+                gained = int(gained * 1.5)
+                msgs.append("BACK-TO-BACK")
+                b2b_hit = True
+                self.b2b_streak += 1
+                st["max_b2b"] = max(st["max_b2b"], self.b2b_streak)
+            elif difficult:
+                self.b2b_streak = 0
+            else:
+                self.b2b_streak = 0
+            self.b2b = difficult
+
+            self.combo += 1
+            if self.combo > 0:
+                gained += 50 * self.combo
+                msgs.append(f"{self.combo} COMBO")
+                st["max_combo"] = max(st["max_combo"], self.combo)
+
+            self.lines += cleared
+
+            if all(not any(row) for row in self.board):
+                pc = True
+                gained += PC_BONUS[cleared]
+                msgs.append("PERFECT CLEAR")
+                st["pcs"] += 1
+        else:
+            self.combo = -1
+            if tspin == 2:
+                gained = 400
+                msgs.append("T-SPIN")
+                st["tspin"] += 1
+                st["tspin_zero"] += 1
+            elif tspin == 1:
+                gained = 100
+                msgs.append("T-SPIN MINI")
+                st["tspin_mini"] += 1
+
+        self.score += gained * level
+
+        leveled = self.level_mode and self.current_level() > level
+        if leveled:
+            msgs.append(f"LEVEL UP! → {self.current_level()}")
+
+        # ---- 멀티플레이: 공격력 계산 → 받을 방해줄 상쇄 → (줄을 못 지웠으면) 방해줄 올라옴
+        attack = 0
+        if cleared:
+            rl = self.rules
+            if tspin == 2:
+                attack = cleared * rl["tspin_mult"]
+            elif tspin == 1:
+                attack = cleared - 1
+            else:
+                attack = rl["attack"][min(cleared, 4) - 1]
+            if b2b_hit:
+                attack += rl["b2b"]
+            if self.combo >= 0:
+                base = COMBO_ATTACK[min(self.combo, len(COMBO_ATTACK) - 1)]
+                attack += int(round(base * rl["combo_pct"] / 100.0))
+            if pc:
+                attack += rl["pc"]
+        canceled = added = 0
+        if self.incoming:
+            if attack:
+                canceled = min(self.incoming, attack)
+                self.incoming -= canceled
+                attack -= canceled
+            if not cleared and self.incoming:
+                added = min(self.incoming, self.rules["max_garbage"])
+                self.incoming -= added
+                self.push_garbage(added)
+        st["attack"] += attack
+
+        done = bool(self.sprint_target) and self.lines >= self.sprint_target
+        if done:
+            self.finished = True
+            self.active = False
+        else:
+            self.new_piece()                 # 스폰 자리가 막혀 있으면 game_over
+
+        return {
+            "cleared": cleared, "tspin": tspin, "b2b": b2b_hit, "combo": self.combo,
+            "pc": pc, "gained": gained * level, "leveled": leveled, "msgs": msgs,
+            "rows": list(info["rows"]), "finished": done, "game_over": self.game_over,
+            "attack": attack, "canceled": canceled, "garbage": added,
+        }
+
+
+# ==========================================================
+# 7. 게임 시계 (일시정지 중에는 멈춤)
+# ==========================================================
+class GameClock:
+    def __init__(self, now=None):
+        self.now = now or time.perf_counter
+        self.reset()
+
+    def reset(self):
+        self.t0 = 0.0
+        self.acc = 0.0
+        self.running = False
+
+    def start(self):
+        if not self.running:
+            self.t0 = self.now()
+            self.running = True
+
+    def stop(self):
+        if self.running:
+            self.acc += self.now() - self.t0
+            self.running = False
+
+    def ms(self):
+        total = self.acc + (self.now() - self.t0 if self.running else 0.0)
+        return int(total * 1000)
+
+
+# ==========================================================
+# 8. 리플레이 (입력 기록 / 저장 / 재생)
+# ==========================================================
+class ReplayRecorder:
+    """플레이어 입력과 낙하/고정 이벤트를 (시각, 종류) 로 기록.
+    시각은 '게임 진행 시간'(일시정지 제외). 이벤트는 (간격ms*16+코드) 정수 하나로 압축."""
+
+    def __init__(self, seed, mode, level_mode, sprint_target):
+        self.seed = seed
+        self.mode = mode
+        self.level_mode = level_mode
+        self.sprint_target = sprint_target
+        self.events = []
+        self.last_t = 0
+        self.truncated = False
+
+    def add(self, t_ms, code):
+        if len(self.events) >= MAX_REPLAY_EVENTS:
+            self.truncated = True
+            return
+        dt = max(0, int(t_ms) - self.last_t)
+        self.last_t += dt
+        self.events.append(dt * 16 + code)
+
+
+def decode_events(packed):
+    out = []
+    t = 0
+    for v in packed:
+        t += v // 16
+        out.append((t, v % 16))
+    return out
+
+
+class ReplayStore:
+    def __init__(self, folder=REPLAY_DIR):
+        self.folder = folder
+
+    def save(self, rec, meta, protected=()):
+        """리플레이를 gzip JSON 으로 저장. 실패해도 게임은 계속 (None 반환)"""
+        try:
+            os.makedirs(self.folder, exist_ok=True)
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            name = f"{stamp}_{rec.mode}.rpl"
+            n = 1
+            while os.path.exists(os.path.join(self.folder, name)):
+                n += 1
+                name = f"{stamp}_{rec.mode}_{n}.rpl"
+            data = {
+                "v": 1, "mode": rec.mode, "seed": rec.seed,
+                "level_mode": rec.level_mode, "sprint_target": rec.sprint_target,
+                "truncated": rec.truncated, "ev": rec.events,
+            }
+            data.update(meta)
+            path = os.path.join(self.folder, name)
+            with gzip.open(path, "wt", encoding="utf-8") as f:
+                json.dump(data, f, separators=(",", ":"))
+            self.prune(set(protected) | {name})
+            return name
+        except Exception as e:
+            print(f"[경고] 리플레이 저장 실패: {e}")
+            return None
+
+    def files(self):
+        try:
+            return sorted(f for f in os.listdir(self.folder) if f.endswith(".rpl"))
+        except Exception:
+            return []
+
+    def prune(self, protected=()):
+        names = self.files()
+        extra = len(names) - MAX_REPLAYS
+        for name in names:                       # 파일명이 시간순이라 오래된 것부터
+            if extra <= 0:
+                break
+            if name in protected:
+                continue
+            try:
+                os.remove(os.path.join(self.folder, name))
+                extra -= 1
+            except Exception:
+                pass
+
+    def load(self, name):
+        try:
+            with gzip.open(os.path.join(self.folder, name), "rt", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not isinstance(data.get("ev"), list):
+                return None
+            return data
+        except Exception:
+            return None
+
+    def delete(self, name):
+        try:
+            os.remove(os.path.join(self.folder, name))
+            return True
+        except Exception:
+            return False
+
+    def listing(self):
+        """(파일명, 메타) 최신순. 손상된 파일은 건너뜀"""
+        out = []
+        for name in reversed(self.files()):
+            d = self.load(name)
+            if d is not None:
+                meta = {k: v for k, v in d.items() if k != "ev"}
+                out.append((name, meta))
+        return out
+
+
+class ReplayPlayer:
+    """기록된 입력으로 게임을 처음부터 다시 진행. 원본 게임과 완전히 별개의 GameCore 사용"""
+
+    def __init__(self, data):
+        self.data = data
+        self.events = decode_events(data.get("ev", []))
+        self.duration = int(data.get("duration_ms") or
+                            (self.events[-1][0] if self.events else 0))
+        self.reset()
+
+    def reset(self):
+        d = self.data
+        self.core = GameCore(seed=d.get("seed", 0),
+                             level_mode=bool(d.get("level_mode", True)),
+                             sprint_target=int(d.get("sprint_target", 0) or 0))
+        self.idx = 0
+        self.pending = None          # (lock 정보, 연출 끝나는 시각)
+        self.pending_start = 0
+        self.t = 0
+
+    @property
+    def ended(self):
+        return self.idx >= len(self.events) and self.pending is None
+
+    def anim(self):
+        """줄 삭제 깜빡임 정보 (rows, step) 또는 None"""
+        if self.pending is None:
+            return None
+        info, end = self.pending
+        step = min(CLEAR_FRAMES, (self.t - (end - CLEAR_TOTAL_MS)) // CLEAR_FRAME_MS + 1)
+        return info["rows"], max(1, step)
+
+    def _apply(self, code):
+        c = self.core
+        if code == EV_LEFT:
+            c.move(-1, 0)
+        elif code == EV_RIGHT:
+            c.move(1, 0)
+        elif code == EV_SOFT:
+            c.soft_drop()
+        elif code == EV_CW:
+            c.rotate(1)
+        elif code == EV_CCW:
+            c.rotate(-1)
+        elif code == EV_HOLD:
+            c.hold()
+        elif code == EV_GRAV:
+            c.gravity_step()
+        elif code == EV_HARD:
+            return c.hard_drop()
+        elif code == EV_LOCK:
+            return c.lock()
+        return None
+
+    def advance_to(self, t_ms):
+        """t_ms 까지의 이벤트를 모두 적용. 연출용 outcome 목록을 돌려줌"""
+        self.t = t_ms
+        outcomes = []
+        while True:
+            nxt = self.events[self.idx] if self.idx < len(self.events) else None
+            if self.pending is not None:
+                info, end = self.pending
+                if (nxt is not None and nxt[0] <= t_ms) or t_ms >= end:
+                    self.pending = None
+                    outcomes.append(self.core.resolve())
+                    continue
+                break
+            if nxt is None or nxt[0] > t_ms or self.core.game_over or self.core.finished:
+                break
+            self.idx += 1
+            info = self._apply(nxt[1])
+            if info:
+                if info["rows"] and not info["lockout"]:
+                    self.pending = (info, nxt[0] + CLEAR_TOTAL_MS)
+                elif info["outcome"]:
+                    outcomes.append(info["outcome"])
+        return outcomes
+
+    def seek(self, t_ms):
+        """원하는 위치로 이동 (처음부터 빠르게 다시 계산)"""
+        self.reset()
+        self.advance_to(t_ms)
+
+
+# ==========================================================
+# 9. 저장소: 통계 / 스프린트 기록 / 업적
+# ==========================================================
+STAT_MODES = ("classic", "sprint", "multi")
+SUM_KEYS = ("soft_drops", "hard_drops", "drop_dist", "pcs", "actions", "attack",
+            "singles", "doubles", "triples", "tetrises",
+            "tspin", "tspin_mini", "tspin_zero", "tspin_single", "tspin_double", "tspin_triple")
+MAX_KEYS = ("max_combo", "max_b2b")
+
+
+def empty_mode_stats():
+    d = {"games": 0, "finished": 0, "fails": 0, "aborted": 0,
+         "play_time_ms": 0, "score_total": 0, "best_score": 0, "lines": 0,
+         "max_survival_ms": 0, "best_time_ms": None, "records_broken": 0, "wins": 0,
+         "pieces": [0] * 7}
+    for k in SUM_KEYS + MAX_KEYS:
+        d[k] = 0
+    return d
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+class StatsStore:
+    """statistics.json : 게임 모드별 누적 통계 + 최근 게임 기록"""
+
+    def __init__(self, path=STATS_FILE):
+        self.path = path
+        self.data = {"version": 1,
+                     "modes": {m: empty_mode_stats() for m in STAT_MODES},
+                     "history": []}
+        self.load()
+
+    def load(self):
+        raw = read_json(self.path, None)
+        if not isinstance(raw, dict):
+            return
+        modes = raw.get("modes")
+        if isinstance(modes, dict):
+            for m in STAT_MODES:
+                src = modes.get(m)
+                if not isinstance(src, dict):
+                    continue
+                dst = self.data["modes"][m]
+                for k in list(dst.keys()):
+                    v = src.get(k)
+                    if k == "pieces":
+                        if isinstance(v, list) and len(v) == 7 and all(_is_int(i) for i in v):
+                            dst[k] = list(v)
+                    elif k == "best_time_ms":
+                        if _is_int(v) and v > 0:
+                            dst[k] = v
+                    elif _is_int(v):
+                        dst[k] = v
+        hist = raw.get("history")
+        if isinstance(hist, list):
+            self.data["history"] = [h for h in hist if isinstance(h, dict)][-MAX_HISTORY:]
+
+    def save(self):
+        return write_json(self.path, self.data)
+
+    def totals(self, mode):
+        return self.data["modes"][mode]
+
+    def add_game(self, s):
+        """게임 1판 결과(summary)를 누적. s['mode'] 별로 따로 저장되어 서로 섞이지 않음"""
+        t = self.data["modes"][s["mode"]]
+        t["games"] += 1
+        if s["outcome"] in ("cleared", "win"):
+            t["finished"] += 1
+            if s["outcome"] == "win":
+                t["wins"] += 1
+        elif s["outcome"] == "gameover":
+            t["fails"] += 1
+        else:
+            t["aborted"] += 1
+        t["play_time_ms"] += s["time_ms"]
+        t["score_total"] += s["score"]
+        t["best_score"] = max(t["best_score"], s["score"])
+        t["lines"] += s["lines"]
+        st = s["stats"]
+        for k in SUM_KEYS:
+            t[k] += int(st.get(k, 0))
+        for k in MAX_KEYS:
+            t[k] = max(t[k], int(st.get(k, 0)))
+        for i in range(7):
+            t["pieces"][i] += int(st["pieces"][i])
+        t["max_survival_ms"] = max(t["max_survival_ms"], s["time_ms"])
+        if s["outcome"] == "cleared":
+            if t["best_time_ms"] is None or s["time_ms"] < t["best_time_ms"]:
+                t["best_time_ms"] = s["time_ms"]
+        if s.get("record") == "broken":
+            t["records_broken"] += 1
+        self.data["history"].append({
+            "mode": s["mode"], "date": s["date"], "outcome": s["outcome"],
+            "time_ms": s["time_ms"], "score": s["score"], "lines": s["lines"],
+            "apm": round(s["apm"], 1), "ppm": round(s["ppm"], 1)})
+        self.data["history"] = self.data["history"][-MAX_HISTORY:]
+        self.save()
+
+
+class SprintStore:
+    """sprint_records.json : best(빠른 순 TOP 10) + recent(최근 완주 기록, 시간순)"""
+
+    def __init__(self, path=SPRINT_FILE):
+        self.path = path
+        self.best = []
+        self.recent = []
+        self.load()
+
+    @staticmethod
+    def _clean(lst, cap):
+        out = []
+        if isinstance(lst, list):
+            for e in lst:
+                if isinstance(e, dict) and _is_int(e.get("time_ms")) and e["time_ms"] > 0:
+                    out.append(e)
+        return out[:cap]
+
+    def load(self):
+        raw = read_json(self.path, None)
+        if isinstance(raw, dict):
+            self.best = self._clean(raw.get("best"), SPRINT_BEST_KEEP)
+            self.best.sort(key=lambda e: e["time_ms"])
+            self.recent = self._clean(raw.get("recent"), SPRINT_RECENT_KEEP)
+
+    def save(self):
+        return write_json(self.path, {"best": self.best, "recent": self.recent})
+
+    def best_ms(self):
+        return self.best[0]["time_ms"] if self.best else None
+
+    def add(self, entry):
+        """기록 추가. 반환: 'first'(첫 완주) / 'broken'(최고 기록 갱신) / None"""
+        prev = self.best_ms()
+        kind = None
+        if prev is None:
+            kind = "first"
+        elif entry["time_ms"] < prev:
+            kind = "broken"
+        self.recent.insert(0, entry)
+        self.recent = self.recent[:SPRINT_RECENT_KEEP]
+        self.best.append(entry)
+        self.best.sort(key=lambda e: e["time_ms"])
+        self.best = self.best[:SPRINT_BEST_KEEP]
+        self.save()
+        return kind
+
+
+# (id, 이름, 설명, 지표, 목표, 방식)  방식: ge=이상, le=이하(작을수록 좋음)
+ACHIEVEMENTS = [
+    ("first_line", "첫 발자국", "처음으로 줄을 삭제한다", "lines_total", 1, "ge"),
+    ("first_tetris", "테트리스!", "한 번에 4줄을 삭제한다", "tetrises", 1, "ge"),
+    ("combo_10", "콤보 폭주", "10콤보를 달성한다", "max_combo", 10, "ge"),
+    ("first_tspin", "회전의 기술", "T-스핀(또는 미니)에 처음 성공한다", "tspin_any", 1, "ge"),
+    ("first_pc", "신의 손", "퍼펙트 클리어를 처음 달성한다", "pcs", 1, "ge"),
+    ("lines_1000", "줄지우기 장인", "누적 1,000줄을 삭제한다", "lines_total", 1000, "ge"),
+    ("sprint_finish", "스프린터", "스프린트 40줄을 완주한다", "sprint_clears", 1, "ge"),
+    ("sprint_record", "신기록 사냥꾼", "스프린트 최고 기록을 갱신한다", "sprint_broken", 1, "ge"),
+    ("score_50k", "5만 점 클럽", "일반 모드에서 50,000점을 넘긴다", "best_score", 50000, "ge"),
+    ("score_100k", "10만 점 클럽", "일반 모드에서 100,000점을 넘긴다", "best_score", 100000, "ge"),
+    ("score_500k", "50만 점의 전설", "일반 모드에서 500,000점을 넘긴다", "best_score", 500000, "ge"),
+    ("survive_5m", "버티기 입문", "한 판에서 5분 이상 생존한다", "max_survival_ms", 300000, "ge"),
+    ("survive_15m", "철인", "한 판에서 15분 이상 생존한다", "max_survival_ms", 900000, "ge"),
+    ("tspin_triple", "트리플 스피너", "T-스핀 트리플에 성공한다", "tspin_triple", 1, "ge"),
+    ("b2b_5", "연속 고난도", "Back-to-Back을 5연속으로 잇는다", "max_b2b", 5, "ge"),
+    ("combo_20", "끝나지 않는 콤보", "20콤보를 달성한다", "max_combo", 20, "ge"),
+    ("pc_10", "완벽주의자", "퍼펙트 클리어를 10회 달성한다", "pcs", 10, "ge"),
+    ("tetris_500", "테트리스 중독", "테트리스를 누적 500회 성공한다", "tetrises", 500, "ge"),
+    ("tspin_100", "T 마스터", "T-스핀을 누적 100회 성공한다", "tspin", 100, "ge"),
+    ("lines_10000", "만 줄의 신화", "누적 10,000줄을 삭제한다", "lines_total", 10000, "ge"),
+    ("games_100", "단골 손님", "게임을 100판 플레이한다", "games_total", 100, "ge"),
+    ("drops_10000", "낙하의 달인", "하드 드롭을 누적 10,000회 한다", "hard_drops", 10000, "ge"),
+    ("sprint_120", "2분의 벽", "스프린트를 2분 안에 완주한다", "sprint_best_ms", 120000, "le"),
+    ("sprint_60", "1분의 벽", "스프린트를 1분 안에 완주한다", "sprint_best_ms", 60000, "le"),
+    ("sprint_40", "초인", "스프린트를 40초 안에 완주한다", "sprint_best_ms", 40000, "le"),
+    ("first_win", "첫 승리", "멀티플레이에서 1위를 차지한다", "multi_wins", 1, "ge"),
+    ("win_10", "상위 포식자", "멀티플레이에서 10번 승리한다", "multi_wins", 10, "ge"),
+    ("attack_100", "공격 개시", "멀티플레이에서 누적 100줄을 공격한다", "attack_total", 100, "ge"),
+]
+ACH_BY_ID = {a[0]: a for a in ACHIEVEMENTS}
+ADD_METRICS = ("lines_total", "tetrises", "tspin", "tspin_any", "tspin_triple", "pcs", "hard_drops",
+               "attack_total")
+MAX_METRICS = ("max_combo", "max_b2b", "best_score", "max_survival_ms")
+
+
+def metrics_from_stats(store):
+    """저장된 누적 통계에서 업적 지표를 계산 (일반 + 스프린트 + 멀티 합산)"""
+    c, s, m = store.totals("classic"), store.totals("sprint"), store.totals("multi")
+    allm = (c, s, m)
+
+    def tot(k):
+        return sum(x[k] for x in allm)
+    return {
+        "lines_total": tot("lines"),
+        "tetrises": tot("tetrises"),
+        "tspin": tot("tspin"),
+        "tspin_any": tot("tspin") + tot("tspin_mini"),
+        "tspin_triple": tot("tspin_triple"),
+        "pcs": tot("pcs"),
+        "hard_drops": tot("hard_drops"),
+        "attack_total": tot("attack"),
+        "max_combo": max(x["max_combo"] for x in allm),
+        "max_b2b": max(x["max_b2b"] for x in allm),
+        "best_score": c["best_score"],
+        "max_survival_ms": c["max_survival_ms"],
+        "sprint_clears": s["finished"],
+        "sprint_best_ms": s["best_time_ms"],
+        "sprint_broken": s["records_broken"],
+        "multi_wins": m["wins"],
+        "games_total": tot("games"),
+    }
+
+
+def session_metrics(core, mode, time_ms):
+    """진행 중인 판의 지표 (저장 전이라도 업적을 바로 달성할 수 있게)"""
+    st = core.stats
+    return {
+        "lines_total": core.lines, "tetrises": st["tetrises"], "tspin": st["tspin"],
+        "tspin_any": st["tspin"] + st["tspin_mini"], "tspin_triple": st["tspin_triple"],
+        "pcs": st["pcs"], "hard_drops": st["hard_drops"], "attack_total": st["attack"],
+        "max_combo": st["max_combo"], "max_b2b": st["max_b2b"],
+        "best_score": core.score if mode == "classic" else 0,
+        "max_survival_ms": time_ms if mode == "classic" else 0,
+    }
+
+
+def combine_metrics(base, sess):
+    m = dict(base)
+    for k in ADD_METRICS:
+        m[k] = base[k] + sess.get(k, 0)
+    for k in MAX_METRICS:
+        m[k] = max(base[k], sess.get(k, 0))
+    return m
+
+
+class AchievementStore:
+    """achievements.json : 달성한 업적과 날짜 (영구 저장)"""
+
+    def __init__(self, path=ACH_FILE):
+        self.path = path
+        self.unlocked = {}
+        raw = read_json(path, None)
+        if isinstance(raw, dict) and isinstance(raw.get("unlocked"), dict):
+            self.unlocked = {k: str(v) for k, v in raw["unlocked"].items() if k in ACH_BY_ID}
+
+    def save(self):
+        return write_json(self.path, {"unlocked": self.unlocked})
+
+    @staticmethod
+    def satisfied(ach, metrics):
+        v = metrics.get(ach[3])
+        if v is None:
+            return False
+        return v >= ach[4] if ach[5] == "ge" else v <= ach[4]
+
+    @staticmethod
+    def progress(ach, metrics):
+        """(진행률 0~1, 표시 문자열)"""
+        v = metrics.get(ach[3])
+        goal = ach[4]
+        if ach[3] in ("max_survival_ms", "sprint_best_ms"):
+            fmt = fmt_time if ach[3] == "sprint_best_ms" else (lambda x: fmt_dur(x))
+            vt = fmt(v) if v is not None and (ach[3] == "sprint_best_ms" or v >= 0) else "-"
+            text = f"{vt} / {fmt(goal)}"
+        else:
+            text = f"{min(v or 0, goal):,} / {goal:,}" if ach[5] == "ge" else f"{v} / {goal}"
+        if v is None:
+            return 0.0, text
+        if ach[5] == "ge":
+            return max(0.0, min(1.0, v / goal)), text
+        return (1.0 if v <= goal else max(0.0, min(1.0, goal / v))), text
+
+    def evaluate(self, metrics):
+        """새로 달성한 업적 목록을 돌려주고 즉시 저장"""
+        new = []
+        for ach in ACHIEVEMENTS:
+            if ach[0] not in self.unlocked and self.satisfied(ach, metrics):
+                self.unlocked[ach[0]] = datetime.date.today().isoformat()
+                new.append(ach)
+        if new:
+            self.save()
+        return new
+
+
+# ==========================================================
+# 10. 사운드 (효과음 + 배경 음악)
+# ==========================================================
+SR_SFX = 22050
+SR_BGM = 16000
+
+
+def _wav_bytes(samples, sr):
+    buf = io.BytesIO()
+    arr = samples if isinstance(samples, array.array) else array.array("h", samples)
+    if sys.byteorder == "big":
+        arr = array.array("h", arr)
+        arr.byteswap()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(arr.tobytes())
+    return buf.getvalue()
+
+
+def synth_tones(seq, sr, amp):
+    """(주파수, 길이ms) 목록 → 16bit 샘플 (부드러운 사각파 느낌)"""
+    out = array.array("h")
+    for freq, dur in seq:
+        n = int(sr * dur / 1000)
+        if freq <= 0:
+            out.extend([0] * n)
+            continue
+        w = 2 * math.pi * freq / sr
+        atk = max(1, min(n // 4, int(sr * 0.004)))
+        rel = max(1, min(n // 3, int(sr * 0.012)))
+        for i in range(n):
+            env = 1.0
+            if i < atk:
+                env = i / atk
+            elif i > n - rel:
+                env = (n - i) / rel
+            s = math.sin(w * i) + 0.35 * math.sin(3 * w * i)
+            out.append(int(amp * env * s * 32767 / 1.35))
+    return out
+
+
+def combo_tone(n):
+    """콤보가 올라갈수록 높은 음"""
+    f = 523.25 * (2 ** (min(n, 14) / 12.0))
+    return [(f, 45), (f * 1.26, 80)]
+
+
+def vol_gain(vol):
+    """슬라이더(0~100) → 진폭. 낮은 쪽을 더 세밀하게"""
+    return (max(0, min(100, vol)) / 100.0) ** 1.6
+
+
+def _midi(n):
+    return 440.0 * 2 ** ((n - 69) / 12.0)
+
+
+def _add_note(buf, sr, start, dur, freq, amp, wave_kind, duty=0.5):
+    """float 버퍼에 음 하나를 더한다 (square / tri / sine)"""
+    i0 = int(start * sr)
+    n = int(dur * sr)
+    if n <= 0 or i0 >= len(buf):
+        return
+    n = min(n, len(buf) - i0)
+    atk = max(1, min(n // 3, int(sr * 0.006)))
+    rel = max(1, min(n // 2, int(sr * 0.05)))
+    step = freq / sr
+    ph = 0.0
+    tau = 2 * math.pi
+    for i in range(n):
+        env = 1.0
+        if i < atk:
+            env = i / atk
+        elif i > n - rel:
+            env = (n - i) / rel
+        if wave_kind == "square":
+            v = 1.0 if ph < duty else -1.0
+        elif wave_kind == "tri":
+            v = 4.0 * abs(ph - 0.5) - 1.0
+        else:
+            v = math.sin(tau * ph)
+        buf[i0 + i] += amp * env * v
+        ph += step
+        if ph >= 1.0:
+            ph -= 1.0
+
+
+def synth_bgm(track):
+    """내장 배경 음악(루프) 생성 - 외부 파일이 없어도 음악이 나오도록 직접 합성.
+    game: 경쾌한 칩튠 / menu: 잔잔한 아르페지오"""
+    sr = SR_BGM
+    if track == "game":
+        bpm = 150
+        chords = [(45, [57, 60, 64, 69]), (41, [53, 57, 60, 65]),
+                  (48, [55, 60, 64, 67]), (43, [55, 59, 62, 67])]
+        beat = 60.0 / bpm
+        bars_per_chord = 2
+        total = len(chords) * bars_per_chord * 4 * beat
+        buf = [0.0] * int(total * sr)
+        lead_a = [3, 2, 1, 2, 3, 3, 2, 0, 1, 2, 3, 2, 1, 0, 1, None]
+        lead_b = [2, 3, 2, 1, 0, 1, 2, 3, 3, 2, 1, 2, 3, None, 2, 1]
+        for ci, (root, tones) in enumerate(chords):
+            t0 = ci * bars_per_chord * 4 * beat
+            for b in range(bars_per_chord * 4):                 # 베이스: 8분음표 옥타브 교차
+                _add_note(buf, sr, t0 + b * beat, beat * 0.45, _midi(root), 0.30, "tri")
+                _add_note(buf, sr, t0 + b * beat + beat * 0.5, beat * 0.45,
+                          _midi(root + 12), 0.22, "tri")
+            for k in range(bars_per_chord * 16):                # 아르페지오: 16분음표
+                tn = tones[(k % 4) if (k // 4) % 2 == 0 else (3 - k % 4)]
+                _add_note(buf, sr, t0 + k * beat / 4, beat / 4 * 0.8, _midi(tn), 0.09,
+                          "square", 0.25)
+            pat = lead_a if ci % 2 == 0 else lead_b             # 리드: 8분음표
+            for k, idx in enumerate(pat):
+                if idx is not None:
+                    _add_note(buf, sr, t0 + k * beat / 2, beat / 2 * 0.85,
+                              _midi(tones[idx] + 12), 0.17, "square", 0.5)
+    else:
+        bpm = 80
+        chords = [(48, [60, 64, 67, 71]), (45, [57, 60, 64, 67]),
+                  (41, [53, 57, 60, 64]), (43, [55, 59, 62, 64])]
+        beat = 60.0 / bpm
+        total = len(chords) * 4 * beat
+        buf = [0.0] * int(total * sr)
+        for ci, (root, tones) in enumerate(chords):
+            t0 = ci * 4 * beat
+            for tn in tones[:3]:                                # 패드
+                _add_note(buf, sr, t0, 4 * beat * 0.98, _midi(tn - 12), 0.06, "sine")
+            _add_note(buf, sr, t0, 2 * beat, _midi(root), 0.22, "sine")
+            _add_note(buf, sr, t0 + 2 * beat, 2 * beat, _midi(root + 7), 0.18, "sine")
+            seq = [0, 1, 2, 3, 2, 1, 2, 3]
+            for k, idx in enumerate(seq):                       # 아르페지오: 8분음표
+                _add_note(buf, sr, t0 + k * beat / 2, beat / 2 * 0.9,
+                          _midi(tones[idx] + 12), 0.14, "tri")
+    peak = max(1e-9, max(abs(v) for v in buf))
+    scale = 0.85 / peak if peak > 0.85 else 1.0
+    return array.array("h", (int(v * scale * 32767) for v in buf))
+
+
+class AudioManager:
+    """효과음: winsound(파일 PlaySound, 비동기) / 배경 음악: winmm MCI (별도 장치라 서로 충돌 없음).
+    - 윈도우가 아니거나 모듈이 없으면 소리 기능만 조용히 꺼짐
+    - 볼륨은 합성 단계에서 적용 (winsound 는 볼륨 조절 불가) → 슬라이더에서 손을 뗄 때 반영"""
+
+    def __init__(self, sfx_on=True, bgm_on=True, sfx_vol=70, bgm_vol=50):
+        self.sfx_on = bool(sfx_on)
+        self.bgm_on = bool(bgm_on)
+        self.sfx_vol = int(sfx_vol)
+        self.bgm_vol = int(bgm_vol)
+        self.sfx_available = SOUND_OK
+        self.bgm_available = WINMM is not None
+        self.dir = self._pick_dir()
+        self._files = {}
+        self._until = 0.0
+        self._prio = 0
+        self.track = None
+        self._q = queue.Queue()
+        self._worker = None
+        self._base = {}
+        self._written = {}
+        if self.dir:
+            self._clean_cache()
+            if self.sfx_available:
+                threading.Thread(target=self._pregen, daemon=True).start()
+
+    # ---------------- 공통 ----------------
+    @staticmethod
+    def _pick_dir():
+        for d in (AUDIO_CACHE_DIR, os.path.join(tempfile.gettempdir(), "neon_tetris_audio")):
+            try:
+                os.makedirs(d, exist_ok=True)
+                probe = os.path.join(d, ".probe")
+                with open(probe, "wb") as f:
+                    f.write(b"0")
+                os.remove(probe)
+                return d
+            except Exception:
+                continue
+        return None
+
+    def _clean_cache(self):
+        try:
+            for n in os.listdir(self.dir):
+                if n.startswith("tt_sfx_"):
+                    os.remove(os.path.join(self.dir, n))
+        except Exception:
+            pass
+
+    # ---------------- 효과음 ----------------
+    def _seq_for(self, name, combo):
+        seq = list(SOUNDS.get(name, []))
+        if combo >= 1:
+            seq += combo_tone(combo)
+        return seq
+
+    def _sfx_path(self, name, combo):
+        key = (name, combo, self.sfx_vol)
+        path = self._files.get(key)
+        if path and os.path.exists(path):
+            return path
+        seq = self._seq_for(name, combo)
+        if not seq or not self.dir:
+            return None
+        samples = synth_tones(seq, SR_SFX, 0.8 * vol_gain(self.sfx_vol))
+        path = os.path.join(self.dir, f"tt_sfx_{name}_{combo}_{self.sfx_vol}.wav")
+        try:
+            with open(path, "wb") as f:
+                f.write(_wav_bytes(samples, SR_SFX))
+        except Exception:
+            return None
+        self._files[key] = path
+        return path
+
+    def _pregen(self):
+        for name in SOUNDS:
+            try:
+                self._sfx_path(name, 0)
+            except Exception:
+                pass
+
+    def play(self, name, combo=0):
+        """효과음 재생. combo>=1 이면 콤보 음을 뒤에 이어 붙임"""
+        if not (self.sfx_on and self.sfx_vol > 0 and self.sfx_available):
+            return
+        prio = SOUND_PRIO.get(name, 1)
+        if combo >= 1:
+            prio = max(prio, SOUND_PRIO["combo"])
+        now = time.perf_counter()
+        if now < self._until and prio < self._prio:      # 더 중요한 소리가 재생 중이면 건너뜀
+            return
+        seq = self._seq_for(name, combo)
+        if not seq:
+            return
+        self._until = now + sum(d for _, d in seq) / 1000.0
+        self._prio = prio
+        path = self._sfx_path(name, combo)
+        try:
+            if path:
+                winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC
+                                   | winsound.SND_NODEFAULT)
+                return
+        except Exception:
+            pass
+        threading.Thread(target=self._beep, args=(seq,), daemon=True).start()   # 예전 방식 대체
+
+    @staticmethod
+    def _beep(seq):
+        for freq, dur in seq:
+            try:
+                winsound.Beep(max(37, min(32767, int(freq))), int(dur))
+            except Exception:
+                return
+
+    def set_sfx_volume(self, vol):
+        self.sfx_vol = int(vol)
+        self._files.clear()
+        self._clean_cache()
+        if self.dir and self.sfx_available:
+            threading.Thread(target=self._pregen, daemon=True).start()
+
+    # ---------------- 배경 음악 ----------------
+    def set_track(self, track, force=False):
+        """track: 'menu' / 'game' / None(끄기)"""
+        self.track = track
+        if not self.bgm_available:
+            return
+        if not (self.bgm_on and track and self.bgm_vol > 0):
+            if self._worker is not None:
+                self._q.put(("stop", None, False))
+            return
+        self._ensure_worker()
+        self._q.put(("play", track, force))
+
+    def set_bgm_on(self, on):
+        self.bgm_on = bool(on)
+        self.set_track(self.track)
+
+    def set_bgm_volume(self, vol):
+        self.bgm_vol = int(vol)
+        self.set_track(self.track, force=True)
+
+    def shutdown(self):
+        if self._worker is not None:
+            self._q.put(("quit", None, False))
+            self._worker.join(timeout=1.0)
+
+    def _ensure_worker(self):
+        if self._worker is None:
+            self._worker = threading.Thread(target=self._bgm_loop, daemon=True)
+            self._worker.start()
+
+    @staticmethod
+    def _mci(cmd):
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(255)
+            err = WINMM.mciSendStringW(cmd, buf, 254, 0)
+            return err, buf.value
+        except Exception:
+            return -1, ""
+
+    def _bgm_file(self, track):
+        """(파일 경로, 외부 파일 여부).  music/ 폴더의 파일이 있으면 그걸 우선 사용"""
+        for ext in (".wav", ".mp3"):
+            p = os.path.join(MUSIC_DIR, track + ext)
+            if os.path.isfile(p):
+                return p, True
+        if not self.dir:
+            return None, False
+        if track not in self._base:
+            self._base[track] = synth_bgm(track)
+        path = os.path.join(self.dir, f"tt_bgm_{track}.wav")
+        if self._written.get(track) != self.bgm_vol or not os.path.exists(path):
+            g = vol_gain(self.bgm_vol)
+            data = array.array("h", (int(s * g) for s in self._base[track]))
+            with open(path, "wb") as f:
+                f.write(_wav_bytes(data, SR_BGM))
+            self._written[track] = self.bgm_vol
+        return path, False
+
+    def _bgm_loop(self):
+        alias = "tt_bgm"
+        playing = None
+        while True:
+            try:
+                cmd = self._q.get(timeout=0.5)
+            except queue.Empty:
+                cmd = None
+            if cmd is None:                                  # 한 곡이 끝나면 처음부터 반복
+                if playing and self._mci(f"status {alias} mode")[1] == "stopped":
+                    self._mci(f"play {alias} from 0")
+                continue
+            while True:                                      # 밀린 명령은 마지막 것만 처리
+                try:
+                    cmd = self._q.get_nowait()
+                except queue.Empty:
+                    break
+            kind, track, force = cmd
+            if kind == "quit":
+                self._mci(f"close {alias}")
+                return
+            try:
+                if kind == "stop":
+                    if playing:
+                        self._mci(f"close {alias}")
+                        playing = None
+                    continue
+                if playing == track and not force and \
+                        self._mci(f"status {alias} mode")[1] == "playing":
+                    continue
+                if playing:
+                    self._mci(f"close {alias}")
+                    playing = None
+                path, external = self._bgm_file(track)
+                if not path:
+                    continue
+                kindtype = "mpegvideo" if path.lower().endswith(".mp3") else "waveaudio"
+                err, _ = self._mci(f'open "{path}" type {kindtype} alias {alias}')
+                if err:
+                    continue
+                if external:
+                    self._mci(f"setaudio {alias} volume to {int(self.bgm_vol * 10)}")
+                self._mci(f"play {alias}")
+                playing = track
+            except Exception:
+                playing = None
+
+
+# ==========================================================
+# 11. 연출(파티클 / 콤보 / 테트리스 / 퍼펙트 클리어 / 알림)
+#     게임 로직과 분리, 연출이 있을 때만 33ms 간격으로 가볍게 갱신
+# ==========================================================
+RAINBOW = ["#FF2E63", "#FF9100", "#FFEA00", "#39FF14", "#00F5FF", "#4D7CFF", "#BF5FFF"]
+MAX_PARTICLES = 160
+
+
+class EffectsManager:
+    def __init__(self):
+        self.particles_on = True
+        self.combo_on = True
+        self.perfect_on = True
+        self.particles = []      # [x, y, vx, vy, life, max_life, color, size, gravity]
+        self.texts = []          # dict
+        self.rings = []          # [cx, cy, r, vr, life, max_life, color, width]
+        self.toasts = []         # [(text, sub), ...] 대기열
+        self.toast_cur = None    # [text, sub, age]
+        self.flash = 0.0         # 테두리 번쩍임 남은 시간
+        self.flash_color = "#FFFFFF"
+
+    def clear(self):
+        self.particles.clear()
+        self.texts.clear()
+        self.rings.clear()
+        self.toasts.clear()
+        self.toast_cur = None
+        self.flash = 0.0
+
+    def active(self):
+        return bool(self.particles or self.texts or self.rings or self.toast_cur
+                    or self.toasts or self.flash > 0)
+
+    # ---------------- 생성 ----------------
+    def _add_particle(self, x, y, vx, vy, life, color, size, gravity=0.0):
+        if len(self.particles) >= MAX_PARTICLES:
+            self.particles.pop(0)
+        self.particles.append([x, y, vx, vy, life, life, color, size, gravity])
+
+    def burst_rows(self, rows, cell, th, per_row=12):
+        """줄 삭제 파티클: 지워진 줄 위에서 사방으로 튀는 불꽃"""
+        if not self.particles_on:
+            return
+        colors = th["COLORS"]
+        for y in rows:
+            for _ in range(per_row):
+                x = random.uniform(0, WIDTH * cell)
+                self._add_particle(x, (y + 0.5) * cell,
+                                   random.uniform(-160, 160), random.uniform(-220, 60),
+                                   random.uniform(0.45, 0.85), random.choice(colors),
+                                   random.uniform(2, 4.5), 520)
+
+    def burst_center(self, cell, n, colors, speed=420, life=1.0, gravity=300):
+        cx, cy = WIDTH * cell / 2, HEIGHT * cell / 2
+        for _ in range(n):
+            a = random.uniform(0, 2 * math.pi)
+            sp = random.uniform(speed * 0.3, speed)
+            self._add_particle(cx, cy, math.cos(a) * sp, math.sin(a) * sp,
+                               random.uniform(life * 0.6, life), random.choice(colors),
+                               random.uniform(2.5, 5.5), gravity)
+
+    def banner(self, text, color, size, dur, y_frac=0.32, pulse=True, rainbow=False):
+        self.texts.append({"text": text, "color": color, "size": size, "dur": dur,
+                           "age": 0.0, "y": y_frac, "pulse": pulse, "rainbow": rainbow})
+        if len(self.texts) > 6:
+            self.texts.pop(0)
+
+    def toast(self, text, sub=""):
+        self.toasts.append((text, sub))
+
+    def combo(self, n, cell, th):
+        """콤보 숫자: 높을수록 크고 화려해짐"""
+        if not self.combo_on:
+            return
+        size = cell * (0.75 + 0.07 * min(n, 14))
+        if n < 3:
+            color, rainbow = th["C_TEXT"], False
+        elif n < 6:
+            color, rainbow = th["C_CYAN"], False
+        elif n < 10:
+            color, rainbow = th["C_PINK"], False
+        else:
+            color, rainbow = "#FFEA00", True
+        self.banner(f"{n} COMBO", color, size, 0.8 + min(n, 12) * 0.03,
+                    y_frac=0.40, rainbow=rainbow)
+        if n >= 5 and self.particles_on:
+            self.burst_center(cell, min(60, 8 + n * 3), RAINBOW if n >= 10 else th["COLORS"],
+                              speed=260 + n * 15, life=0.8)
+
+    def tetris(self, cell, th):
+        self.banner("TETRIS!", "#FFFFFF", cell * 1.5, 1.2, y_frac=0.28, rainbow=True)
+        self.flash = 0.45
+        self.flash_color = th["C_CYAN"]
+        if self.particles_on:
+            self.burst_center(cell, 70, RAINBOW, speed=520, life=1.0)
+            self.rings.append([WIDTH * cell / 2, HEIGHT * cell / 2, 10, 520, 0.7, 0.7,
+                               th["C_CYAN"], 4])
+
+    def tspin(self, text, cell, th):
+        self.banner(text, th["C_CYAN"], cell * 0.9, 1.0, y_frac=0.22)
+        self.flash = 0.3
+        self.flash_color = th["C_PINK"]
+        if self.particles_on:
+            self.burst_center(cell, 30, [th["C_CYAN"], th["C_PINK"], "#FFFFFF"],
+                              speed=360, life=0.7)
+
+    def perfect(self, cell, th):
+        """퍼펙트 클리어: 화면 전체에 퍼지는 링 + 색종이 + 큰 글자"""
+        if not self.perfect_on:
+            return
+        w, h = WIDTH * cell, HEIGHT * cell
+        self.banner("PERFECT CLEAR", "#FFFFFF", cell * 1.15, 2.4, y_frac=0.45, rainbow=True)
+        self.flash = 0.8
+        self.flash_color = "#FFEA00"
+        for i in range(4):
+            self.rings.append([w / 2, h / 2, 5, 420 + i * 120, 1.4 + i * 0.2, 1.4 + i * 0.2,
+                               RAINBOW[(i * 2) % 7], 5])
+        if self.particles_on:
+            for _ in range(70):                      # 위에서 떨어지는 색종이
+                self._add_particle(random.uniform(0, w), random.uniform(-h * 0.3, 0),
+                                   random.uniform(-40, 40), random.uniform(60, 220),
+                                   random.uniform(1.6, 2.6), random.choice(RAINBOW),
+                                   random.uniform(3, 6), 90)
+            self.burst_center(cell, 60, RAINBOW, speed=600, life=1.4)
+
+    def record(self, cell, th):
+        """스프린트 신기록 축하"""
+        w, h = WIDTH * cell, HEIGHT * cell
+        self.banner("NEW RECORD!", "#FFEA00", cell * 1.2, 3.2, y_frac=0.36, rainbow=True)
+        self.flash = 1.0
+        self.flash_color = "#FFEA00"
+        self.rings.append([w / 2, h / 2, 5, 380, 1.6, 1.6, "#FFEA00", 5])
+        for _ in range(90):
+            self._add_particle(random.uniform(0, w), random.uniform(-h * 0.4, 0),
+                               random.uniform(-50, 50), random.uniform(80, 260),
+                               random.uniform(2.0, 3.2), random.choice(RAINBOW),
+                               random.uniform(3, 6), 100)
+
+    def on_outcome(self, o, cell, th):
+        """줄 삭제/고정 결과(outcome)에 맞는 연출을 켠다"""
+        if o["cleared"]:
+            self.burst_rows(o["rows"], cell, th)
+            if o["tspin"]:
+                if self.combo_on:
+                    names = ("", " SINGLE", " DOUBLE", " TRIPLE")
+                    mini = "T-SPIN MINI" if o["tspin"] == 1 else "T-SPIN"
+                    self.tspin(mini + names[min(o["cleared"], 3)] if o["tspin"] == 2
+                               or o["cleared"] < 3 else mini, cell, th)
+            elif o["cleared"] == 4 and self.combo_on:
+                self.tetris(cell, th)
+            if o["b2b"] and self.combo_on:
+                self.banner("BACK-TO-BACK", th["C_PINK"], cell * 0.6, 1.0, y_frac=0.55,
+                            pulse=False)
+            if o["combo"] >= 1:
+                self.combo(o["combo"], cell, th)
+            if o["pc"]:
+                self.perfect(cell, th)
+        elif o["tspin"] and self.combo_on:
+            self.tspin("T-SPIN" if o["tspin"] == 2 else "T-SPIN MINI", cell, th)
+
+    # ---------------- 갱신 / 그리기 ----------------
+    def tick(self, dt):
+        dt = min(dt, 0.1)
+        alive = []
+        for p in self.particles:
+            p[4] -= dt
+            if p[4] > 0:
+                p[3] += p[8] * dt
+                p[0] += p[2] * dt
+                p[1] += p[3] * dt
+                alive.append(p)
+        self.particles = alive
+        for t in self.texts:
+            t["age"] += dt
+        self.texts = [t for t in self.texts if t["age"] < t["dur"]]
+        for r in self.rings:
+            r[4] -= dt
+            r[2] += r[3] * dt
+        self.rings = [r for r in self.rings if r[4] > 0]
+        self.flash = max(0.0, self.flash - dt)
+        if self.toast_cur is None and self.toasts:
+            text, sub = self.toasts.pop(0)
+            self.toast_cur = [text, sub, 0.0]
+        if self.toast_cur is not None:
+            self.toast_cur[2] += dt
+            if self.toast_cur[2] > 3.2:
+                self.toast_cur = None
+
+    def draw(self, cv, cell, th):
+        """연출 레이어만 지우고 다시 그림 (보드 전체를 다시 그리지 않음)"""
+        cv.delete("fx")
+        w, h = WIDTH * cell, HEIGHT * cell
+        for r in self.rings:
+            frac = max(0.0, r[4] / r[5])
+            cv.create_oval(r[0] - r[2], r[1] - r[2], r[0] + r[2], r[1] + r[2],
+                           outline=r[6], width=max(1, int(r[7] * frac)), tags="fx")
+        for p in self.particles:
+            s = p[7] * min(1.0, p[4] / p[5] * 1.5)
+            cv.create_oval(p[0] - s, p[1] - s, p[0] + s, p[1] + s,
+                           fill=p[6], outline="", tags="fx")
+        if self.flash > 0:
+            cv.create_rectangle(2, 2, w - 2, h - 2, outline=self.flash_color,
+                                width=max(2, int(6 * min(1.0, self.flash * 2))), tags="fx")
+        for t in self.texts:
+            age = t["age"]
+            size = t["size"]
+            if t["pulse"]:
+                size *= 1 + 0.35 * max(0.0, 1 - age / 0.25)
+            if t["rainbow"]:
+                color = RAINBOW[int(age * 12) % 7]
+            else:
+                color = t["color"]
+            fade = t["dur"] - age
+            if fade < 0.25:                          # 끝날 때 배경색과 섞어 사라지듯
+                color = mix(color, th["C_BG"], 1 - fade / 0.25)
+            y = h * t["y"] - min(age, 1.0) * cell * 0.4
+            font = ("Arial", -max(8, int(size)), "bold")
+            cv.create_text(w / 2 + 2, y + 2, text=t["text"], fill=th["C_BG"],
+                           font=font, tags="fx")
+            cv.create_text(w / 2, y, text=t["text"], fill=color, font=font, tags="fx")
+        if self.toast_cur is not None:                # 업적 알림 (화면 위쪽)
+            text, sub, age = self.toast_cur
+            slide = min(1.0, age / 0.25) * min(1.0, (3.2 - age) / 0.25)
+            y0 = -50 + 56 * max(0.0, slide)
+            cv.create_rectangle(8, y0, w - 8, y0 + 46, fill=th["C_PANEL"],
+                                outline=th["C_PINK"], width=2, tags="fx")
+            cv.create_text(w / 2, y0 + 15, text="🏆 " + text, fill=th["C_CYAN"],
+                           font=(FONT, max(9, int(cell * 0.38)), "bold"), tags="fx")
+            cv.create_text(w / 2, y0 + 33, text=sub, fill=th["C_TEXT"],
+                           font=(FONT, max(8, int(cell * 0.28))), tags="fx")
+
+
+# ==========================================================
+# 12. 도우미 위젯
+# ==========================================================
+class ScrollFrame(tk.Frame):
+    """세로 스크롤이 되는 프레임 (목록이 길어도 화면이 깨지지 않게)"""
+
+    def __init__(self, parent, bg):
+        super().__init__(parent, bg=bg)
+        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0)
+        self.sb = tk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.inner = tk.Frame(self.canvas, bg=bg)
+        self.inner.bind("<Configure>",
+                        lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfig(self.win, width=e.width))
+        self.canvas.configure(yscrollcommand=self.sb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.sb.pack(side="right", fill="y")
+
+    def _wheel(self, e):
+        self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
+    def finish(self):
+        """내용을 다 채운 뒤 호출 → 모든 하위 위젯에서 마우스 휠 스크롤"""
+        def bind(w):
+            w.bind("<MouseWheel>", self._wheel)
+            for ch in w.winfo_children():
+                bind(ch)
+        bind(self)
+
+
+# ==========================================================
+# 13. 메인 게임 (UI / 타이머 / 입력)
+# ==========================================================
+class Tetris:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(f"NEON TETRIS v{VERSION}")
+        self.root.resizable(False, False)
+
+        # 저장되는 설정 (settings.json 에서 불러옴)
+        self.keys = DEFAULT_KEYS.copy()
+        self.level_mode = True
+        self.sound_pref = True          # 사용자가 고른 효과음 설정 (윈도우가 아니면 실제론 꺼짐)
+        self.sound_on = SOUND_OK
+        self.bg_path = None
+        self.theme_name = DEFAULT_THEME
+        self.custom_theme = default_custom_theme()
+        self.fx_particles = True
+        self.fx_combo = True
+        self.fx_perfect = True
+        self.bgm_on = True
+        self.bgm_vol = 50
+        self.sfx_vol = 70
+        self.nickname = ""
+        self.sens = dict(DEFAULT_SENS)
+        self.rules = sanitize_rules(None)
+        self.custom_rules = None
+        self.limits = {}                      # 방장이 설정한 개별 제약 {닉네임: {제약: True}}
+        self.room_rules = sanitize_rules(None)   # 참가자가 받은 방장 규칙
+        self.room_limits = {}
+        self.room_rules_set = False
+        self.match_limits = {}
+        self.match_rules = sanitize_rules(None)
+        self.raw_settings = {}
+        self.load_settings()
+        self.apply_sens()
+
+        self.th = build_theme(self.theme_name, self.custom_theme)
+        self.root.configure(bg=self.th["C_PANEL"])
+
+        self.scores = self.load_scores()
+        self.last_rank = None
+        self.score_recorded = False
+
+        self.stats = StatsStore()
+        self.sprint = SprintStore()
+        self.ach = AchievementStore()
+        self.replays = ReplayStore()
+        self.audio = AudioManager(self.sound_on, self.bgm_on, self.sfx_vol, self.bgm_vol)
+        self.fx = EffectsManager()
+        self.sync_fx_flags()
+        self.clock = GameClock()
+        self.net = NetworkManager()
+        if self.nickname:
+            self.net.nickname = self.nickname
+        self.nickname = self.net.nickname
+        self.net_job = None
+        self.net_in_match = False       # 대전 진행 중 (결과 신호를 받기 전까지)
+        self.target_mode = "RANDOM"
+        self.last_attacker = None
+        self.match_ids = []
+        self.dead_ids = set()
+        self.alive_now = 0
+        self.match_result = None
+        self.players = []
+        self.lobby_refs = {}
+        self.lobby_rooms = []
+        self.spec_target = None         # 지금 보고 있는 상대
+        self.spec_data = None
+        self.board_job = None
+        self.last_snap = None
+
+        self.mode = "classic"            # classic / sprint / multi
+        self.core = None
+        self.recorder = None
+        self.finalized = True
+        self.had_play = False
+        self.clock_locked = False
+        self.base_metrics = metrics_from_stats(self.stats)
+        self.last_summary = None
+        self.last_replay = None
+
+        self.bg_src = None
+        self.bg_photo = None
+        self.cell = BASE_CELL
+        self.mbs = int(BASE_CELL * 0.6)
+        self.fullscreen = False
+        self.waiting_for = None
+        self.base_w = 600
+        self.base_h = 660
+
+        self.screen = "game"
+        self.page = None
+        self.page_builder = None
+        self.page_closer = None
+        self.page_key = None
+
+        self.started = False
+        self.paused = False
+        self.counting = False
+        self.game_over = False
+
+        self.animating = False
+        self.clearing = []
+        self.anim_step = 0
+
+        self.timer = None
+        self.count_timer = None
+        self.lock_timer = None
+        self.anim_timer = None
+        self.hud_job = None
+        self.hud_n = 0
+        self.fx_job = None
+        self.fx_last = 0.0
+        self.results_job = None
+
+        self.repeat_job = None
+        self.repeat_key = None
+        self.held = set()
+        self.release_jobs = {}
+
+        self.build_ui()
+
+        if self.bg_path and PIL_OK:
+            self.load_background(self.bg_path, silent=True)
+
+        self.root.update_idletasks()      # 창 모드 기본 크기를 재서 다른 화면들도 같은 크기로
+        self.base_w = max(600, self.container.winfo_reqwidth())
+        self.base_h = max(640, self.container.winfo_reqheight())
+
+        self.root.bind("<KeyPress>", self.on_press)
+        self.root.bind("<KeyRelease>", self.on_release)
+        self.root.bind("<FocusOut>", self.on_focus_out)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        self.restart()
+        self.show_menu()
+
+    # 점수 / 줄 수는 core 에서 읽어옴 (v2 코드와 같은 이름 유지)
+    @property
+    def score(self):
+        return self.core.score if self.core else 0
+
+    @property
+    def lines(self):
+        return self.core.lines if self.core else 0
+
+    # ======================================================
+    # 설정 / 기록 저장 불러오기
+    # ======================================================
+    def load_settings(self):
+        data = read_json(SETTINGS_FILE, None)
+        if not isinstance(data, dict):
+            return
+        self.raw_settings = data           # 모르는 항목도 저장할 때 그대로 보존
+
+        merged = DEFAULT_KEYS.copy()
+        saved = data.get("keys", {})
+        if isinstance(saved, dict):
+            for action in merged:
+                if isinstance(saved.get(action), str):
+                    merged[action] = saved[action]
+        if len(set(merged.values())) == len(merged):   # 키 중복이면 무시
+            self.keys = merged
+
+        self.level_mode = bool(data.get("level_mode", True))
+        self.sound_pref = bool(data.get("sound", True))
+        self.sound_on = self.sound_pref and SOUND_OK
+        path = data.get("bg_path")
+        if isinstance(path, str) and os.path.isfile(path):
+            self.bg_path = path
+
+        if data.get("theme") in THEMES or data.get("theme") == CUSTOM_NAME:
+            self.theme_name = data["theme"]
+        self.custom_theme = sanitize_custom(data.get("custom_theme"))
+        self.fx_particles = bool(data.get("fx_particles", True))
+        self.fx_combo = bool(data.get("fx_combo", True))
+        self.fx_perfect = bool(data.get("fx_perfect", True))
+        self.bgm_on = bool(data.get("bgm_on", True))
+        sens = data.get("sensitivity")
+        if isinstance(sens, dict):
+            for k, (lo, hi) in SENS_RANGE.items():
+                v = sens.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    self.sens[k] = max(lo, min(hi, int(v)))
+        self.rules = sanitize_rules(data.get("multi_rules"))
+        if isinstance(data.get("custom_rules"), dict):
+            self.custom_rules = sanitize_rules(data["custom_rules"])
+        nick = data.get("nickname")
+        if isinstance(nick, str) and nick.strip():
+            self.nickname = nick.strip()[:20]
+        for key, attr in (("bgm_volume", "bgm_vol"), ("sfx_volume", "sfx_vol")):
+            v = data.get(key)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                setattr(self, attr, max(0, min(100, int(v))))
+
+    def save_settings(self):
+        data = dict(self.raw_settings)
+        data.update({
+            "keys": self.keys,
+            "level_mode": self.level_mode,
+            "sound": self.sound_pref,
+            "bg_path": self.bg_path,
+            "theme": self.theme_name,
+            "custom_theme": self.custom_theme,
+            "fx_particles": self.fx_particles,
+            "fx_combo": self.fx_combo,
+            "fx_perfect": self.fx_perfect,
+            "bgm_on": self.bgm_on,
+            "bgm_volume": self.bgm_vol,
+            "sfx_volume": self.sfx_vol,
+            "nickname": self.nickname,
+            "sensitivity": self.sens,
+            "multi_rules": self.rules,
+            "custom_rules": self.custom_rules,
+        })
+        if write_json(SETTINGS_FILE, data):
+            self.raw_settings = data
+
+    def apply_sens(self):
+        """감도 값을 REPEAT 표에 반영 (DAS/ARR/소프트 드롭)"""
+        s = self.sens
+        REPEAT["왼쪽 이동"] = (s["das"], s["arr"])
+        REPEAT["오른쪽 이동"] = (s["das"], s["arr"])
+        REPEAT["아래 이동"] = (s["soft_delay"], s["soft_arr"])
+
+    def set_sens(self, key, v):
+        lo, hi = SENS_RANGE[key]
+        self.sens[key] = max(lo, min(hi, int(v)))
+        self.apply_sens()
+        self.save_settings()
+
+    def reset_sens(self):
+        self.sens = dict(DEFAULT_SENS)
+        self.apply_sens()
+        self.save_settings()
+        self.open_page("settings", self.build_settings)
+
+    def sync_fx_flags(self):
+        self.fx.particles_on = self.fx_particles
+        self.fx.combo_on = self.fx_combo
+        self.fx.perfect_on = self.fx_perfect
+
+    def load_scores(self):
+        """highscore.json 에서 TOP 5 불러오기 (예전 형식도 호환)"""
+        data = read_json(HIGHSCORE_FILE, None)
+        if not isinstance(data, dict):
+            return []
+        result = []
+        for item in data.get("high_scores", []):
+            if isinstance(item, dict) and isinstance(item.get("score"), int):
+                result.append({"score": item["score"],
+                               "date": str(item.get("date", ""))})
+        if not result and isinstance(data.get("high_score"), int) \
+                and data["high_score"] > 0:
+            result.append({"score": data["high_score"], "date": ""})
+        result.sort(key=lambda e: e["score"], reverse=True)
+        return result[:MAX_RECORDS]
+
+    def best_score(self):
+        return self.scores[0]["score"] if self.scores else 0
+
+    def record_score(self):
+        """일반 모드 점수를 TOP 5 에 반영하고 highscore.json 저장 (게임당 1회).
+        스프린트 점수는 여기에 섞이지 않는다."""
+        if self.core is None or self.mode != "classic":
+            return
+        if self.score_recorded or self.score <= 0:
+            return
+        self.score_recorded = True
+
+        entry = {"score": self.score, "date": datetime.date.today().isoformat()}
+        self.scores.append(entry)
+        self.scores.sort(key=lambda e: e["score"], reverse=True)
+        self.scores = self.scores[:MAX_RECORDS]
+
+        self.last_rank = None
+        for i, e in enumerate(self.scores):
+            if e is entry:
+                self.last_rank = i
+
+        write_json(HIGHSCORE_FILE, {"high_score": self.best_score(),
+                                    "high_scores": self.scores})
+
+    def on_close(self):
+        try:
+            self.cancel_timers()
+            self.stop_repeat()
+            self.record_score()
+            self.finalize_game("aborted")
+            self.save_settings()
+            self.net.leave()
+            self.audio.shutdown()
+        except Exception as e:
+            print(f"[경고] 종료 처리 중 오류: {e}")
+        self.root.destroy()
+
+    # ======================================================
+    # 테마 색 / 글꼴 도우미
+    # ======================================================
+    @property
+    def scale(self):
+        return self.cell / BASE_CELL
+
+    def F(self, size, bold=False):
+        """화면 크기(전체화면)에 맞춰 커지는 글꼴"""
+        return (FONT, max(7, int(size * self.scale)), "bold" if bold else "normal")
+
+    def make_button(self, parent, text, command, width=11, font=None, pady=3):
+        # takefocus=0: 스페이스바로 버튼이 눌리는 문제 방지
+        th = self.th
+        return tk.Button(
+            parent, text=text, width=width, command=command,
+            bg=th["C_BTN"], fg=th["C_CYAN"], activebackground=th["C_CYAN"],
+            activeforeground=th["C_BG"], disabledforeground=mix(th["C_TEXT"], th["C_BTN"], 0.6),
+            relief="flat", bd=0, font=font or (FONT, 9, "bold"),
+            takefocus=0, cursor="hand2", pady=pady
+        )
+
+    # ======================================================
+    # 게임 화면 UI 구성 (v2 레이아웃 + 새 버튼)
+    # ======================================================
+    def build_ui(self):
+        th = self.th
+        # 전체화면에서 가운데 정렬되도록 container 안에 모두 배치
+        self.container = tk.Frame(self.root, bg=th["C_PANEL"])
+
+        self.canvas = tk.Canvas(
+            self.container,
+            width=WIDTH * self.cell, height=HEIGHT * self.cell,
+            bg=th["C_BG"], highlightthickness=2,
+            highlightbackground=th["C_CYAN"], highlightcolor=th["C_CYAN"]
+        )
+        self.canvas.pack(side="left", padx=10, pady=10)
+
+        self.panel = tk.Frame(self.container, padx=10, bg=th["C_PANEL"])
+        self.panel.pack(side="left", fill="y")
+
+        self.title_label = tk.Label(self.panel, text="TETRIS", bg=th["C_PANEL"],
+                                    fg=th["C_CYAN"], font=("Arial", 24, "bold"))
+        self.title_label.pack(pady=(10, 2))
+
+        self.score_label = tk.Label(
+            self.panel, text="SCORE\n0", bg=th["C_PANEL"], fg=th["C_TEXT"],
+            font=("Arial", 15, "bold"))
+        self.score_label.pack(pady=2)
+
+        self.high_label = tk.Label(
+            self.panel, text="BEST 0", bg=th["C_PANEL"], fg=th["C_PINK"],
+            font=("Arial", 11, "bold"))
+        self.high_label.pack(pady=2)
+
+        self.info_label = tk.Label(
+            self.panel, text="LEVEL -  |  LINES 0", bg=th["C_PANEL"],
+            fg=th["C_TEXT"], font=("Arial", 10, "bold"))
+        self.info_label.pack(pady=(2, 0))
+
+        self.time_label = tk.Label(
+            self.panel, text="TIME 0:00.00", bg=th["C_PANEL"],
+            fg=th["C_CYAN"], font=("Arial", 10, "bold"))
+        self.time_label.pack(pady=(0, 6))
+
+        # 버튼 (2열 배치)
+        btns = tk.Frame(self.panel, bg=th["C_PANEL"])
+        btns.pack(pady=2)
+
+        self.btn_mode = self.make_button(btns, "", self.toggle_level_mode)
+        self.btn_sound = self.make_button(btns, "", self.toggle_sound)
+        self.btn_full = self.make_button(btns, "", self.toggle_fullscreen)
+        self.btn_result = self.make_button(btns, "📊 결과", self.show_last_results)
+        self.btn_replay = self.make_button(btns, "🎬 리플레이", self.replay_last)
+
+        rows = [
+            (self.make_button(btns, "▶ 시작/재개", self.start_game),
+             self.make_button(btns, "Ⅱ 일시정지", self.pause)),
+            (self.make_button(btns, "새 게임", self.new_game_button),
+             self.make_button(btns, "조작 설정", self.show_settings)),
+            (self.btn_mode, self.btn_sound),
+            (self.make_button(btns, "🖼 배경 변경", self.change_background),
+             self.make_button(btns, "배경 초기화", self.reset_background)),
+            (self.btn_full,
+             self.make_button(btns, "🏆 기록", self.show_records)),
+            (self.make_button(btns, "☰ 메뉴", self.go_menu),
+             self.make_button(btns, "⚙ 설정", lambda: self.open_page("settings", self.build_settings))),
+            (self.btn_result, self.btn_replay),
+        ]
+        for r, (a, b) in enumerate(rows):
+            a.grid(row=r, column=0, padx=2, pady=2)
+            b.grid(row=r, column=1, padx=2, pady=2)
+
+        self.btn_target = self.make_button(btns, "", self.cycle_target, width=24)
+        self.btn_target.grid(row=len(rows), column=0, columnspan=2, padx=2, pady=2)
+        self.btn_target.grid_remove()          # 멀티플레이일 때만 표시
+
+        if not SOUND_OK:
+            self.btn_sound.config(state="disabled")
+
+        # NEXT(3개) / HOLD 미니 캔버스
+        self.mini = tk.Frame(self.panel, bg=th["C_PANEL"])
+        self.mini.pack(pady=(10, 0))
+
+        next_frame = tk.Frame(self.mini, bg=th["C_PANEL"])
+        next_frame.pack(side="left", padx=5, anchor="n")
+        tk.Label(next_frame, text="NEXT", bg=th["C_PANEL"], fg=th["C_CYAN"],
+                 font=("Arial", 11, "bold")).pack()
+        self.next_canvas = tk.Canvas(
+            next_frame, width=5 * self.mbs, height=9 * self.mbs,
+            bg=th["C_BG"], highlightthickness=1, highlightbackground=th["C_CYAN"])
+        self.next_canvas.pack()
+
+        hold_frame = tk.Frame(self.mini, bg=th["C_PANEL"])
+        hold_frame.pack(side="left", padx=5, anchor="n")
+        tk.Label(hold_frame, text="HOLD", bg=th["C_PANEL"], fg=th["C_PINK"],
+                 font=("Arial", 11, "bold")).pack()
+        self.hold_canvas = tk.Canvas(
+            hold_frame, width=5 * self.mbs, height=4 * self.mbs,
+            bg=th["C_BG"], highlightthickness=1, highlightbackground=th["C_PINK"])
+        self.hold_canvas.pack()
+
+        # 조작키 설정창 (기본은 숨김, 열면 NEXT/HOLD 자리를 대신 사용)
+        self.settings = tk.Frame(self.panel, bg=th["C_PANEL"])
+        tk.Label(self.settings, text="조작키 설정", bg=th["C_PANEL"], fg=th["C_CYAN"],
+                 font=(FONT, 12, "bold")).pack(pady=4)
+
+        self.key_buttons = {}
+        for action in self.keys:
+            row = tk.Frame(self.settings, bg=th["C_PANEL"])
+            row.pack(fill="x", pady=1)
+            tk.Label(row, text=action, width=10, anchor="w", bg=th["C_PANEL"],
+                     fg=th["C_TEXT"], font=(FONT, 9)).pack(side="left")
+            btn = tk.Button(row, width=8, bg=th["C_BTN"], fg=th["C_CYAN"], relief="flat",
+                            takefocus=0,
+                            command=lambda a=action: self.change_key(a))
+            btn.pack(side="right")
+            self.key_buttons[action] = btn
+
+        self.make_button(self.settings, "기본 설정 복구",
+                         self.reset_keys, width=14).pack(pady=6)
+
+        self.status = tk.Label(
+            self.panel, text="시작 버튼을 눌러주세요.", bg=th["C_PANEL"],
+            fg=th["C_CYAN"], wraplength=190, font=(FONT, 9))
+        self.status.pack(pady=8)
+
+        # 상대 화면 (멀티플레이일 때만 오른쪽에 표시)
+        self.spec_frame = tk.Frame(self.container, bg=th["C_PANEL"])
+        self.spec_title = tk.Label(self.spec_frame, text="👁 상대 화면", bg=th["C_PANEL"],
+                                   fg=th["C_PINK"], font=(FONT, 11, "bold"))
+        self.spec_title.pack(pady=(10, 2))
+        sc = self.spec_cell()
+        self.spec_cv = tk.Canvas(self.spec_frame, width=WIDTH * sc, height=HEIGHT * sc,
+                                 bg=th["C_BG"], highlightthickness=1,
+                                 highlightbackground=th["C_PINK"])
+        self.spec_cv.pack()
+        self.spec_info = tk.Label(self.spec_frame, text="", bg=th["C_PANEL"], fg=th["C_TEXT"],
+                                  font=(FONT, 9))
+        self.spec_info.pack(pady=4)
+        self.btn_spec = self.make_button(self.spec_frame, "", self.cycle_spec, width=18)
+        self.btn_spec.pack(pady=2)
+        self.btn_spec.bind("<Button-3>", lambda e: self.cycle_spec(-1))
+        self.update_spec_button()
+
+        self.update_key_buttons()
+        self.update_mode_button()
+        self.update_sound_button()
+        self.update_full_button()
+        self.update_result_buttons()
+
+    def rebuild_game_ui(self):
+        """테마가 바뀌었을 때 게임 화면을 새 색으로 다시 만든다 (게임 상태는 core 에 있어 유지됨)"""
+        was_shown = self.container.winfo_ismapped()
+        status = self.status.cget("text")
+        self.container.destroy()
+        self.build_ui()
+        self.apply_layout(self.cell, redraw=False)
+        self.status.config(text=status)
+        self.update_mode_widgets()
+        if was_shown:
+            self.container.pack(expand=True)
+
+    def apply_layout(self, cell, redraw=True):
+        """블록 크기를 바꿔 화면 크기에 맞춤 (전체화면 대응)"""
+        self.cell = cell
+        self.mbs = max(14, int(cell * 0.6))
+        self.canvas.config(width=WIDTH * cell, height=HEIGHT * cell)
+        self.next_canvas.config(width=5 * self.mbs, height=9 * self.mbs)
+        self.hold_canvas.config(width=5 * self.mbs, height=4 * self.mbs)
+        sc = self.spec_cell()
+        self.spec_cv.config(width=WIDTH * sc, height=HEIGHT * sc)
+        self.rebuild_background()
+        if redraw:
+            self.draw()
+            self.draw_next()
+            self.draw_hold()
+
+    # ======================================================
+    # 화면 전환 (메인 메뉴 / 게임 / 각종 페이지)
+    # ======================================================
+    def page_size(self):
+        s = self.scale
+        return int(self.base_w * s), int(self.base_h * s)
+
+    def close_page(self):
+        if self.page_closer:
+            try:
+                self.page_closer()
+            except Exception:
+                pass
+            self.page_closer = None
+        if self.page is not None:
+            self.page.destroy()
+            self.page = None
+        self.page_key = None
+
+    def leave_game_screen(self):
+        """게임 화면을 떠날 때: 진행 중이면 일시정지 (시간도 멈춤)"""
+        if self.screen != "game":
+            return
+        if self.counting:
+            if self.count_timer is not None:
+                self.root.after_cancel(self.count_timer)
+                self.count_timer = None
+            self.counting = False
+            if self.started:
+                self.paused = True
+            self.canvas.delete("overlay")
+        elif self.started and not self.paused and not self.game_over:
+            self.pause()
+        self.stop_repeat()
+        self.held.clear()
+        self.waiting_for = None
+        if self.results_job is not None:
+            self.root.after_cancel(self.results_job)
+            self.results_job = None
+        self.cancel_hud()
+
+    def goto_game(self):
+        self.leave_game_screen()
+        self.close_page()
+        self.container.pack_forget()
+        self.container.pack(expand=True)
+        self.screen = "game"
+        self.page_builder = None
+        self.audio.set_track(None if self.game_over else "game")
+        self.update_mode_widgets()
+        self.draw()
+        self.draw_next()
+        self.draw_hold()
+
+    def open_page(self, name, builder, *args):
+        """게임 화면 대신 페이지(메뉴/통계/설정 등)를 보여준다"""
+        if self.in_match() and self.screen == "game":
+            self.status.config(text="대전 중에는 다른 화면으로 갈 수 없어요. (☰ 메뉴 = 나가기)")
+            return
+        self.leave_game_screen()
+        self.close_page()
+        self.container.pack_forget()
+        self.screen = name
+        self.page_builder = (name, builder, args)
+        w, h = self.page_size()
+        self.page = tk.Frame(self.root, bg=self.th["C_PANEL"], width=w, height=h)
+        self.page.pack_propagate(False)
+        self.page.pack(expand=True)
+        builder(self.page, *args)
+        self.audio.set_track("menu")
+
+    def refresh_page(self):
+        if self.page_builder and self.screen != "game":
+            name, builder, args = self.page_builder
+            self.open_page(name, builder, *args)
+
+    def show_menu(self):
+        self.open_page("menu", self.build_menu)
+
+    def go_menu(self):
+        """게임 화면의 ☰ 메뉴 버튼. 대전 중이면 확인 후 나가기(탈락 처리)"""
+        if self.mode == "multi" and (self.net.connected or self.net_in_match):
+            if self.in_match() and not messagebox.askyesno(
+                    "대전 나가기", "지금 나가면 탈락(패배) 처리돼요. 나갈까요?"):
+                return
+            self.leave_match()
+        self.show_menu()
+
+    def start_mode(self, mode):
+        """메뉴에서 모드 선택. 같은 모드로 진행 중인 판이 있으면 이어서(일시정지 상태) 보여줌"""
+        if self.mode == mode and self.started and not self.game_over:
+            self.goto_game()
+            return
+        self.mode = mode
+        self.goto_game()
+        self.restart()
+        self.update_mode_widgets()
+
+    def update_mode_widgets(self):
+        sprint = self.mode == "sprint"
+        multi = self.mode == "multi"
+        self.title_label.config(text="SPRINT" if sprint else "VERSUS" if multi else "TETRIS")
+        if multi:
+            self.btn_target.grid()
+            self.update_target_button()
+            self.spec_frame.pack(side="left", anchor="n", padx=(0, 10))
+            self.draw_spec()
+        else:
+            self.btn_target.grid_remove()
+            self.spec_frame.pack_forget()
+        if sprint or multi:
+            self.btn_mode.config(text="레벨 해당 없음", state="disabled")
+        else:
+            self.btn_mode.config(state="normal")
+            self.update_mode_button()
+
+    # ======================================================
+    # 전체화면 (F11 / 버튼, Esc 로 해제)
+    # ======================================================
+    def toggle_fullscreen(self):
+        self.fullscreen = not self.fullscreen
+        self.root.attributes("-fullscreen", self.fullscreen)
+
+        if self.fullscreen:
+            self.root.update_idletasks()
+            sh = self.root.winfo_screenheight()
+            cell = max(BASE_CELL, min(60, (sh - 60) // HEIGHT))
+        else:
+            cell = BASE_CELL
+
+        self.apply_layout(cell)
+        if not self.fullscreen:
+            self.root.geometry("")   # 창 크기 자동 복원
+        self.update_full_button()
+        self.refresh_page()          # 메뉴/통계 등 페이지도 새 크기에 맞게 다시 구성
+
+    def update_full_button(self):
+        self.btn_full.config(
+            text="창 모드" if self.fullscreen else "⛶ 전체화면")
+
+    # ======================================================
+    # 모드 / 사운드 토글
+    # ======================================================
+    def update_mode_button(self):
+        self.btn_mode.config(
+            text="레벨업 ON" if self.level_mode else "레벨업 OFF")
+
+    def toggle_level_mode(self):
+        if self.mode == "sprint":
+            return
+        self.set_level_mode(not self.level_mode)
+        self.status.config(
+            text="레벨업 모드: 줄을 지울수록 빨라져요." if self.level_mode
+            else "클래식 모드: 속도 고정.")
+        self.draw()
+
+    def set_level_mode(self, on):
+        self.level_mode = bool(on)
+        if self.core is not None and self.mode == "classic":
+            self.core.level_mode = self.level_mode
+        self.update_mode_button()
+        self.save_settings()
+
+    def current_level(self):
+        return self.core.current_level() if self.core else 1
+
+    def get_speed(self):
+        if self.mode == "sprint":
+            return SPRINT_SPEED
+        if not self.level_mode:
+            return SPEED
+        return max(MIN_SPEED, SPEED - (self.current_level() - 1) * SPEED_STEP)
+
+    def update_sound_button(self):
+        if not SOUND_OK:
+            self.btn_sound.config(text="사운드 미지원")
+        else:
+            self.btn_sound.config(
+                text="사운드 ON" if self.sound_on else "사운드 OFF")
+
+    def toggle_sound(self):
+        if not SOUND_OK:
+            return
+        self.set_sfx_on(not self.sound_on)
+
+    def set_sfx_on(self, on):
+        self.sound_pref = bool(on)
+        self.sound_on = self.sound_pref and SOUND_OK
+        self.audio.sfx_on = self.sound_on
+        self.update_sound_button()
+        self.save_settings()
+
+    def set_bgm_on(self, on):
+        self.bgm_on = bool(on)
+        self.audio.set_bgm_on(self.bgm_on)
+        self.save_settings()
+
+    def play(self, name, combo=0):
+        self.audio.play(name, combo)
+
+    # ======================================================
+    # 배경화면
+    # ======================================================
+    def load_background(self, path, silent=False):
+        if not PIL_OK:
+            if not silent:
+                self.status.config(text="Pillow 설치 실패로 배경을 쓸 수 없어요.")
+            return False
+        try:
+            self.bg_src = Image.open(path).convert("RGB")
+        except Exception:
+            if not silent:
+                self.status.config(text="이미지를 불러올 수 없어요.")
+            return False
+        self.bg_path = path
+        self.rebuild_background()
+        return True
+
+    def rebuild_background(self):
+        """원본 이미지를 현재 캔버스 크기에 맞춰 다시 생성"""
+        if self.bg_src is None or not PIL_OK:
+            self.bg_photo = None
+            return
+        size = (WIDTH * self.cell, HEIGHT * self.cell)
+        img = ImageOps.fit(self.bg_src, size, RESAMPLE)
+        dark = Image.new("RGB", size, (15, 16, 22))
+        self.bg_photo = ImageTk.PhotoImage(Image.blend(img, dark, 0.4))
+
+    def change_background(self):
+        if not PIL_OK:
+            self.status.config(text="Pillow 설치 실패로 배경을 쓸 수 없어요.")
+            return
+        if self.started and not self.paused and not self.game_over \
+                and not self.counting:
+            self.pause()
+
+        path = filedialog.askopenfilename(
+            title="배경 이미지 선택",
+            filetypes=[("이미지 파일", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"),
+                       ("모든 파일", "*.*")])
+        if not path:
+            return
+        if self.load_background(path):
+            self.status.config(text="배경화면을 적용했어요.")
+            self.save_settings()
+            self.draw()
+
+    def reset_background(self):
+        self.bg_src = None
+        self.bg_photo = None
+        self.bg_path = None
+        self.save_settings()
+        self.status.config(text="기본 배경으로 되돌렸어요.")
+        self.draw()
+
+    # ======================================================
+    # 기록 보기 (v2 TOP 5 팝업 그대로)
+    # ======================================================
+    def show_records(self):
+        if self.started and not self.paused and not self.game_over \
+                and not self.counting:
+            self.pause()
+        if not self.scores:
+            text = "아직 기록이 없어요."
+        else:
+            text = "\n".join(
+                f"{i + 1}위   {e['score']:,}점   {e['date']}"
+                for i, e in enumerate(self.scores))
+        messagebox.showinfo("TOP 5", text)
+
+    def update_result_buttons(self):
+        self.btn_result.config(state="normal" if self.last_summary else "disabled")
+        self.btn_replay.config(state="normal" if self.last_replay else "disabled")
+
+    # ======================================================
+    # 게임 초기화
+    # ======================================================
+    def restart(self, seed=None):
+        self.cancel_timers()
+        self.stop_repeat()
+        self.cancel_hud()
+        if self.core is not None:
+            self.record_score()               # 진행 중이던 점수도 기록에 반영 (일반 모드만)
+            self.finalize_game("aborted")     # 통계/리플레이 저장
+
+        if seed is None:
+            seed = random.getrandbits(32)
+        sprint = self.mode == "sprint"
+        target = SPRINT_LINES if sprint else 0
+        lm = self.level_mode and self.mode == "classic"
+        self.core = GameCore(seed, lm, target,
+                             self.match_rules if self.mode == "multi" else None,
+                             self.match_limits if self.mode == "multi" else None)   # 새 판은 완전히 새 상태
+        # 대전은 상대 공격이 섞여 입력만으로 재현할 수 없어 리플레이를 기록하지 않음
+        self.recorder = None if self.mode == "multi" else ReplayRecorder(seed, self.mode, lm, target)
+        self.clock.reset()
+        self.clock_locked = False
+        self.finalized = False
+        self.had_play = False
+        self.score_recorded = False
+        self.last_rank = None
+        self.last_summary = None
+        self.last_replay = None
+        self.base_metrics = metrics_from_stats(self.stats)
+        self.fx.clear()
+
+        self.started = False
+        self.paused = False
+        self.counting = False
+        self.game_over = False
+        self.animating = False
+        self.clearing = []
+
+        self.status.config(text="시작 버튼을 눌러주세요.")
+        self.update_result_buttons()
+        self.update_time_label()
+        self.draw()
+        self.draw_next()
+        self.draw_hold()
+        if self.screen == "game":
+            self.audio.set_track("game")
+
+    def cancel_lock(self):
+        if self.lock_timer is not None:
+            self.root.after_cancel(self.lock_timer)
+            self.lock_timer = None
+
+    def cancel_timers(self, include_anim=True):
+        if self.timer is not None:
+            self.root.after_cancel(self.timer)
+            self.timer = None
+        if self.count_timer is not None:
+            self.root.after_cancel(self.count_timer)
+            self.count_timer = None
+        self.cancel_lock()
+        if include_anim:
+            if self.anim_timer is not None:
+                self.root.after_cancel(self.anim_timer)
+                self.anim_timer = None
+            if self.results_job is not None:
+                self.root.after_cancel(self.results_job)
+                self.results_job = None
+
+    # ======================================================
+    # 시간 표시(HUD) - 게임 중일 때만 0.1초마다 라벨 한 줄 갱신
+    # ======================================================
+    def cancel_hud(self):
+        if self.hud_job is not None:
+            self.root.after_cancel(self.hud_job)
+            self.hud_job = None
+
+    def start_hud(self):
+        self.cancel_hud()
+        self.hud_n = 0
+        self.hud_job = self.root.after(100, self.hud_tick)
+
+    def hud_tick(self):
+        self.hud_job = None
+        if (self.screen != "game" or not self.started or self.paused
+                or self.game_over or self.core is None):
+            return
+        self.update_time_label()
+        self.hud_n += 1
+        if self.hud_n % 10 == 0:          # 1초마다 업적(생존 시간 등) 확인
+            self.check_achievements()
+        self.hud_job = self.root.after(100, self.hud_tick)
+
+    def update_time_label(self):
+        ms = self.clock.ms() if self.core else 0
+        mins = ms / 60000.0
+        apm = self.core.stats["actions"] / mins if (self.core and mins > 0.05) else 0
+        text = f"TIME {fmt_time(ms)}  |  APM {apm:.0f}"
+        if text != getattr(self, "_time_text", None):
+            self._time_text = text
+            self.time_label.config(text=text)
+
+    # ======================================================
+    # 시작 / 카운트다운
+    # ======================================================
+    def start_game(self):
+        if self.game_over or self.counting:
+            return
+        if self.settings.winfo_ismapped():
+            return
+        if self.started and not self.paused:
+            return
+        self.paused = False
+        self.begin_countdown()
+
+    def begin_countdown(self):
+        self.cancel_timers(include_anim=False)
+        self.counting = True
+        self.count_number = 3
+        self.status.config(text="게임 준비 중...")
+        self.draw()
+        self.countdown()
+
+    def countdown(self):
+        self.canvas.delete("overlay")
+        text = str(self.count_number) if self.count_number > 0 else "START!"
+        self.canvas.create_text(
+            WIDTH * self.cell // 2, HEIGHT * self.cell // 2, text=text,
+            fill=self.th["C_CYAN"], font=("Arial", int(self.cell * 1.5), "bold"),
+            tags="overlay")
+
+        if self.count_number > 0:
+            self.count_number -= 1
+            self.count_timer = self.root.after(700, self.countdown)
+        else:
+            self.count_timer = self.root.after(500, self.finish_countdown)
+
+    def finish_countdown(self):
+        self.count_timer = None
+        self.counting = False
+        self.started = True
+        self.paused = False
+        self.had_play = True
+        if not self.clock_locked:
+            self.clock.start()              # 카운트다운이 끝난 순간부터 시간 측정
+        self.status.config(text=self.idle_text())
+        self.draw()
+        self.start_hud()
+        if not self.animating:
+            self.ensure_lock()
+            self.start_gravity()
+
+    # ======================================================
+    # NEXT / HOLD 표시
+    # ======================================================
+    def draw_next(self):
+        if self.core is None:
+            return
+        cv = self.next_canvas
+        cv.delete("all")
+        slot = 3 * self.mbs
+        for i, index in enumerate(self.core.queue[:NEXT_COUNT]):
+            draw_mini_piece(cv, index, 5 * self.mbs, slot, i * slot, self.mbs, self.th)
+
+    def draw_hold(self):
+        if self.core is None:
+            return
+        cv = self.hold_canvas
+        cv.delete("all")
+        if self.core.hold_index is not None:
+            draw_mini_piece(cv, self.core.hold_index, 5 * self.mbs, 4 * self.mbs, 0,
+                            self.mbs, self.th, dim=self.core.hold_used)
+
+    # ======================================================
+    # 입력 → 게임 동작 (성공한 동작만 리플레이에 기록)
+    # ======================================================
+    def idle_text(self):
+        text = "게임 진행 중"
+        if self.mode == "multi" and self.match_limits:
+            text += " · 🚫 " + ", ".join(lb for k, lb in LIMIT_KEYS if self.match_limits.get(k))
+        return text
+
+    def rec(self, code):
+        if self.recorder is not None and self.started:
+            self.recorder.add(self.clock.ms(), code)
+
+    def after_move(self):
+        """플레이어가 움직인 뒤 락 딜레이 처리 (바닥이면 타이머 연장)"""
+        core = self.core
+        if core.collides(core.x, core.y + 1, core.shape):
+            if self.lock_timer is None:
+                self.lock_timer = self.root.after(LOCK_DELAY, self.on_lock_timer)
+            elif core.lock_resets < MAX_LOCK_RESETS:
+                self.root.after_cancel(self.lock_timer)
+                core.lock_resets += 1
+                self.lock_timer = self.root.after(LOCK_DELAY, self.on_lock_timer)
+        else:
+            self.cancel_lock()
+
+    def ensure_lock(self):
+        core = self.core
+        if core.active and self.lock_timer is None \
+                and core.collides(core.x, core.y + 1, core.shape):
+            self.lock_timer = self.root.after(LOCK_DELAY, self.on_lock_timer)
+
+    def do_move(self, dx):
+        if self.core.move(dx, 0):
+            self.rec(EV_LEFT if dx < 0 else EV_RIGHT)
+            self.after_move()
+            self.draw()
+            return True
+        return False
+
+    def do_soft(self):
+        if self.core.soft_drop():
+            self.rec(EV_SOFT)
+            self.after_move()
+            self.draw()
+            return True
+        return False
+
+    def do_rotate(self, direction):
+        if self.core.rotate(direction):
+            self.rec(EV_CW if direction > 0 else EV_CCW)
+            self.play("rotate")
+            self.after_move()
+            self.draw()
+            return True
+        return False
+
+    def do_hold(self):
+        if self.core.limits.get("no_hold"):
+            self.status.config(text="🚫 방장이 홀드를 금지했어요")
+            return False
+        if self.core.hold():
+            self.rec(EV_HOLD)
+            self.play("hold")
+            self.cancel_lock()
+            self.draw_hold()
+            self.draw_next()
+            if self.core.game_over:
+                self.end_game()
+                return True
+            self.draw()
+            return True
+        return False
+
+    def do_drop(self):
+        if not self.core.active:
+            return False
+        self.rec(EV_HARD)
+        self.handle_lock(self.core.hard_drop())
+        return True
+
+    def on_lock_timer(self):
+        """락 딜레이가 끝나 블록이 자동으로 고정됨"""
+        self.lock_timer = None
+        core = self.core
+        if not core.active or self.game_over or self.animating or self.paused \
+                or self.counting:
+            return
+        self.rec(EV_LOCK)
+        self.handle_lock(core.lock())
+
+    # ======================================================
+    # 고정 / 줄 삭제 연출 / 점수 후처리
+    # ======================================================
+    def handle_lock(self, info):
+        self.cancel_lock()
+        if info is None:
+            return
+        if info["lockout"]:                   # 화면 위로 쌓이면 게임 오버
+            self.end_game()
+            return
+        rows = info["rows"]
+        if rows:
+            core = self.core
+            if core.sprint_target and core.lines + len(rows) >= core.sprint_target:
+                self.clock.stop()             # 마지막 줄을 완성한 순간 시간 정지
+                self.clock_locked = True
+            self.start_clear_animation(rows)
+        else:
+            self.after_lock(info["outcome"])
+            if self.core.game_over:
+                self.end_game()
+                return
+            self.draw()
+            if self.started and not self.paused and not self.game_over \
+                    and not self.counting:
+                self.start_gravity()
+
+    def start_clear_animation(self, rows):
+        self.animating = True
+        self.clearing = rows
+        self.anim_step = 0
+        if self.timer is not None:
+            self.root.after_cancel(self.timer)
+            self.timer = None
+        self.animate_clear()
+
+    def animate_clear(self):
+        self.anim_timer = None
+        if self.anim_step >= CLEAR_FRAMES:
+            self.finish_clear()
+            return
+        self.anim_step += 1
+        self.draw()
+        self.anim_timer = self.root.after(CLEAR_FRAME_MS, self.animate_clear)
+
+    def finish_clear(self):
+        outcome = self.core.resolve()
+        self.clearing = []
+        self.animating = False
+        self.after_lock(outcome)
+        if outcome["finished"]:
+            self.finish_sprint()
+            return
+        if self.core.game_over:
+            self.end_game()
+            return
+        self.draw()
+        if self.started and not self.paused and not self.game_over \
+                and not self.counting:
+            self.start_gravity()
+
+    @staticmethod
+    def outcome_sound(o):
+        """줄 삭제 결과 → (효과음 이름, 콤보 수). 리플레이도 같은 규칙 사용"""
+        combo = o["combo"] if o["combo"] >= 1 else 0
+        if o["pc"]:
+            name = "pc"
+        elif o["leveled"]:
+            name = "levelup"
+        elif o["cleared"] == 4:
+            name = "tetris"
+        elif o["tspin"]:
+            name = "tspin"
+        elif o["cleared"]:
+            name = "clear"
+        else:
+            name = "lock"
+        return name, combo
+
+    def after_lock(self, o):
+        """점수/메시지/효과음/연출/업적 후처리 (점수 계산 자체는 GameCore 가 함)"""
+        if self.mode == "multi":
+            self.after_lock_multi(o)
+        if o["msgs"]:
+            self.status.config(text=" · ".join(o["msgs"]))
+        elif not self.game_over and self.started:
+            self.status.config(text=self.idle_text())
+        name, combo = self.outcome_sound(o)
+        self.play(name, combo)
+        self.fx.on_outcome(o, self.cell, self.th)
+        if self.fx.active():
+            self.kick_fx()
+        self.check_achievements()
+        self.draw_next()
+        self.draw_hold()
+
+    def check_achievements(self):
+        if self.core is None or self.finalized:
+            return
+        m = combine_metrics(self.base_metrics,
+                            session_metrics(self.core, self.mode, self.clock.ms()))
+        new = self.ach.evaluate(m)
+        for a in new:
+            self.fx.toast(a[1], a[2])
+            self.play("achieve")
+        if new:
+            self.kick_fx()
+
+    # ======================================================
+    # 게임 종료 / 스프린트 완주 / 결과 저장
+    # ======================================================
+    def finalize_game(self, outcome):
+        """한 판의 결과를 통계 / 스프린트 기록 / 리플레이 / 업적에 저장 (판당 1회)"""
+        if self.core is None or self.finalized or not self.had_play:
+            return None
+        c = self.core
+        self.finalized = True
+        if outcome == "aborted" and sum(c.stats["pieces"]) == 0:
+            return None                      # 블록 하나도 못 놓고 나간 판은 기록하지 않음
+        self.clock.stop()
+        time_ms = self.clock.ms()
+        mins = max(time_ms / 60000.0, 1e-6)
+        stats = dict(c.stats)
+        stats["pieces"] = list(c.stats["pieces"])
+        summary = {
+            "mode": self.mode, "outcome": outcome,
+            "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "time_ms": time_ms, "score": c.score, "lines": c.lines,
+            "level": c.current_level(),
+            "apm": stats["actions"] / mins, "ppm": c.lines / mins,
+            "stats": stats, "pieces_total": sum(stats["pieces"]),
+            "record": None, "replay": None, "new_ach": [],
+        }
+        try:
+            if self.recorder is not None and self.recorder.events:
+                meta = {"date": summary["date"], "outcome": outcome, "score": c.score,
+                        "lines": c.lines, "time_ms": time_ms,
+                        "duration_ms": time_ms + CLEAR_TOTAL_MS, "apm": round(summary["apm"], 1)}
+                keep = {e.get("replay") for e in self.sprint.best if e.get("replay")}
+                summary["replay"] = self.replays.save(self.recorder, meta, keep)
+            if outcome == "cleared":
+                entry = {"time_ms": time_ms, "date": summary["date"],
+                         "apm": round(summary["apm"], 1), "lines": c.lines,
+                         "pieces": summary["pieces_total"], "replay": summary["replay"]}
+                summary["record"] = self.sprint.add(entry)
+            self.stats.add_game(summary)
+            new = self.ach.evaluate(metrics_from_stats(self.stats))
+            summary["new_ach"] = [a[1] for a in new]
+            for a in new:
+                self.fx.toast(a[1], a[2])
+            if new:
+                self.play("achieve")
+                self.kick_fx()
+            self.base_metrics = metrics_from_stats(self.stats)
+        except Exception as e:
+            print(f"[경고] 결과 저장 중 오류 (게임은 계속됩니다): {e}")
+        self.last_summary = summary
+        self.last_replay = summary.get("replay")
+        self.update_result_buttons()
+        return summary
+
+    def end_game(self):
+        """게임 오버 (일반 모드 / 스프린트 실패)"""
+        if self.game_over:
+            return
+        self.game_over = True
+        self.core.active = False
+        self.cancel_timers()
+        self.stop_repeat()
+        self.cancel_hud()
+        self.clock.stop()
+        self.clock_locked = True
+        self.animating = False
+        self.clearing = []
+        self.record_score()
+        self.finalize_game("gameover")
+        if self.mode == "multi":
+            self.send_board_now()
+            self.net.report_dead()
+            self.status.config(text=f"💀 탈락! (남은 {max(0, self.alive_now - 1)}명 / 결과를 기다리는 중)")
+            self.play("gameover")
+            self.audio.set_track(None)
+            self.update_time_label()
+            self.draw()
+            return
+        if self.mode == "sprint":
+            self.status.config(text=f"실패! {min(self.lines, SPRINT_LINES)}/{SPRINT_LINES}줄")
+        else:
+            self.status.config(
+                text="게임 오버! 🎉 신기록!" if self.last_rank == 0 else "게임 오버!")
+        self.play("gameover")
+        self.audio.set_track(None)
+        self.update_time_label()
+        self.draw()
+        self.schedule_results(1500)
+
+    def finish_sprint(self):
+        """40줄 완주"""
+        self.game_over = True
+        self.core.active = False
+        self.cancel_timers()
+        self.stop_repeat()
+        self.cancel_hud()
+        self.animating = False
+        self.clearing = []
+        self.clock.stop()
+        summary = self.finalize_game("cleared")
+        t = summary["time_ms"] if summary else self.clock.ms()
+        kind = summary["record"] if summary else None
+        if kind:
+            self.status.config(text=f"🎉 NEW RECORD!  {fmt_time(t)}")
+            self.fx.record(self.cell, self.th)
+            self.kick_fx()
+            self.play("record")
+        else:
+            self.status.config(text=f"완주!  {fmt_time(t)}")
+            self.play("levelup")
+        self.audio.set_track(None)
+        self.update_time_label()
+        self.draw()
+        self.schedule_results(3200 if kind else 1600)
+
+    def schedule_results(self, delay):
+        if self.results_job is not None:
+            self.root.after_cancel(self.results_job)
+        self.results_job = self.root.after(delay, self.show_last_results)
+
+    def show_last_results(self):
+        self.results_job = None
+        if self.last_summary:
+            self.open_page("results", self.build_results, self.last_summary)
+
+    def replay_last(self):
+        if self.last_replay:
+            self.open_page("replay_view", self.build_replay_view, self.last_replay)
+
+    # ======================================================
+    # 연출 갱신 루프 (연출이 있을 때만 약 30fps, 없으면 멈춤)
+    # ======================================================
+    def kick_fx(self):
+        if self.fx_job is None and self.fx.active():
+            self.fx_last = time.perf_counter()
+            self.fx_job = self.root.after(33, self.fx_loop)
+
+    def fx_loop(self):
+        self.fx_job = None
+        now = time.perf_counter()
+        dt = now - self.fx_last
+        self.fx_last = now
+        self.fx.tick(dt)
+        if self.screen == "game":
+            self.fx.draw(self.canvas, self.cell, self.th)
+        if self.fx.active():
+            self.fx_job = self.root.after(33, self.fx_loop)
+        elif self.screen == "game":
+            self.canvas.delete("fx")
+
+    # ======================================================
+    # 자동 낙하
+    # ======================================================
+    def start_gravity(self):
+        if self.timer is not None:
+            self.root.after_cancel(self.timer)
+        self.timer = self.root.after(self.get_speed(), self.tick)
+
+    def tick(self):
+        self.timer = None
+        if not self.started or self.paused or self.game_over \
+                or self.counting or self.animating:
+            return
+
+        core = self.core
+        if core.active:
+            if core.gravity_step():
+                self.rec(EV_GRAV)
+                self.after_move()
+                self.draw()
+            else:
+                self.ensure_lock()
+
+        self.timer = self.root.after(self.get_speed(), self.tick)
+
+    # ======================================================
+    # 일시정지 (시간 측정도 함께 멈춤)
+    # ======================================================
+    def pause(self):
+        if self.mode == "multi" or not self.started or self.game_over or self.counting:
+            return                      # 대전은 일시정지할 수 없음
+        if self.paused:
+            self.start_game()
+            return
+
+        self.paused = True
+        self.clock.stop()
+        self.cancel_hud()
+        if self.timer is not None:
+            self.root.after_cancel(self.timer)
+            self.timer = None
+        self.cancel_lock()
+        self.stop_repeat()
+        self.status.config(text="일시정지")
+        self.update_time_label()
+        self.draw()
+
+    # ======================================================
+    # 조작키 설정 (v2 그대로)
+    # ======================================================
+    def show_settings(self):
+        if self.counting or self.in_match():
+            return
+
+        if self.settings.winfo_ismapped():
+            self.settings.pack_forget()
+            self.mini.pack(before=self.status, pady=(10, 0))
+            self.waiting_for = None
+            self.status.config(text="")
+            if self.started and not self.game_over:
+                self.paused = True
+                self.clock.stop()
+                self.status.config(text="일시정지")
+                self.draw()
+        else:
+            if self.started and not self.paused:
+                self.pause()
+            self.mini.pack_forget()
+            self.settings.pack(before=self.status, fill="x", pady=6)
+
+    def open_key_settings(self):
+        """설정 페이지에서 '조작키 변경' → 게임 화면의 조작키 패널을 연다"""
+        self.goto_game()
+        if not self.settings.winfo_ismapped():
+            self.show_settings()
+
+    def change_key(self, action):
+        self.waiting_for = action
+        self.status.config(text=f"{action}에 사용할 키를 누르세요.")
+
+    def reset_keys(self):
+        self.keys = DEFAULT_KEYS.copy()
+        self.waiting_for = None
+        self.update_key_buttons()
+        self.save_settings()
+        self.status.config(text="기본 키로 복구했습니다.")
+
+    def update_key_buttons(self):
+        for action, btn in self.key_buttons.items():
+            key = self.keys[action]
+            btn.config(text="Space" if key == "space" else key.upper())
+
+    # ======================================================
+    # 키 입력 (DAS: 길게 누르면 직접 반복 처리)
+    # ======================================================
+    def action_of(self, key):
+        if key in ("shift_l", "shift_r"):
+            return "홀드"
+        for action, k in self.keys.items():
+            if k == key:
+                return action
+        return None
+
+    def can_act(self):
+        return (self.screen == "game" and self.started and not self.paused
+                and not self.game_over and not self.counting and not self.animating
+                and self.core.active and not self.settings.winfo_ismapped())
+
+    def apply_action(self, action):
+        """동작 실행. 실제로 수행됐으면 True"""
+        if action == "왼쪽 이동":
+            return self.do_move(-1)
+        if action == "오른쪽 이동":
+            return self.do_move(1)
+        if action == "아래 이동":
+            return self.do_soft()
+        if action == "시계 회전":
+            return self.do_rotate(1)
+        if action == "반시계 회전":
+            return self.do_rotate(-1)
+        if action == "즉시 낙하":
+            return self.do_drop()
+        if action == "홀드":
+            return self.do_hold()
+        return False
+
+    def start_repeat(self, key, action, delay):
+        self.stop_repeat()
+        self.repeat_key = key
+        self.repeat_job = self.root.after(
+            delay, lambda: self.do_repeat(key, action))
+
+    def stop_repeat(self):
+        if self.repeat_job is not None:
+            self.root.after_cancel(self.repeat_job)
+        self.repeat_job = None
+        self.repeat_key = None
+
+    def do_repeat(self, key, action):
+        self.repeat_job = None
+        if key not in self.held or not (
+                self.started and not self.paused
+                and not self.game_over and not self.counting):
+            return
+        if self.can_act():
+            self.apply_action(action)
+        self.repeat_job = self.root.after(
+            REPEAT[action][1], lambda: self.do_repeat(key, action))
+
+    def on_press(self, event):
+        key = event.keysym.lower()
+
+        # 리눅스 자동반복(release+press 쌍) 무시
+        if key in self.release_jobs:
+            self.root.after_cancel(self.release_jobs.pop(key))
+            return
+        if key in self.held:             # 윈도우 자동반복 무시
+            return
+        self.held.add(key)
+
+        # 키 변경 대기 중
+        if self.waiting_for:
+            if key == "escape":
+                self.waiting_for = None
+                self.status.config(text="취소했습니다.")
+                return
+            if key in self.keys.values():
+                self.status.config(text="이미 사용 중인 키입니다.")
+                return
+            self.keys[self.waiting_for] = key
+            self.waiting_for = None
+            self.update_key_buttons()
+            self.save_settings()
+            self.status.config(text="키 설정 완료")
+            return
+
+        if key == "f11":
+            self.toggle_fullscreen()
+            return
+        if key == "escape":
+            if self.fullscreen:
+                self.toggle_fullscreen()
+            elif self.screen not in ("game", "menu"):
+                self.show_menu()
+            return
+
+        if self.screen != "game":
+            if self.page_key:
+                self.page_key(key)
+            return
+
+        if self.settings.winfo_ismapped() or self.counting:
+            return
+
+        if key == "tab" and self.mode == "multi":      # 공격 대상 바꾸기
+            self.cycle_target()
+            return
+        if key == "v" and self.mode == "multi" and "v" not in self.keys.values():
+            self.cycle_spec()                          # 상대 화면 바꾸기
+            return
+
+        action = self.action_of(key)
+        if action is None:
+            return
+        if action == "일시정지":
+            self.pause()
+            return
+        if not self.can_act():
+            return
+
+        if self.apply_action(action):
+            self.core.stats["actions"] += 1      # APM: 키를 '누른' 횟수 (꾹 누름 반복은 제외)
+        if action in REPEAT:
+            self.start_repeat(key, action, REPEAT[action][0])
+
+    def on_release(self, event):
+        key = event.keysym.lower()
+        if key in self.release_jobs:
+            return
+        # 바로 처리하지 않고 잠깐 기다려 자동반복 여부 확인
+        self.release_jobs[key] = self.root.after(
+            15, lambda: self.finish_release(key))
+
+    def finish_release(self, key):
+        self.release_jobs.pop(key, None)
+        self.held.discard(key)
+        if self.repeat_key == key:
+            self.stop_repeat()
+            # 다른 이동키가 아직 눌려 있으면 그쪽으로 이어서 반복
+            for hk in list(self.held):
+                act = self.action_of(hk)
+                if act in REPEAT and self.can_act():
+                    self.start_repeat(hk, act, REPEAT[act][1])
+                    break
+
+    def on_focus_out(self, event):
+        if event.widget is not self.root:
+            return
+        for job in self.release_jobs.values():
+            self.root.after_cancel(job)
+        self.release_jobs.clear()
+        self.held.clear()
+        self.stop_repeat()
+
+    # ======================================================
+    # 화면 그리기
+    # ======================================================
+    def update_labels(self):
+        self.score_label.config(text=f"SCORE\n{self.score:,}")
+        if self.mode == "sprint":
+            best = self.sprint.best_ms()
+            self.high_label.config(text=f"BEST {fmt_time(best)}" if best else "BEST --")
+            self.info_label.config(
+                text=f"LINES {min(self.lines, SPRINT_LINES)} / {SPRINT_LINES}")
+        elif self.mode == "multi":
+            self.high_label.config(text=f"ALIVE {self.alive_now}/{len(self.match_ids)}")
+            self.info_label.config(text=f"LINES {self.lines}  |  ATK {self.core.stats['attack']}")
+        else:
+            self.high_label.config(
+                text=f"BEST {max(self.best_score(), self.score):,}")
+            level = self.current_level() if self.level_mode else "-"
+            self.info_label.config(text=f"LEVEL {level}  |  LINES {self.lines}")
+
+    def draw_gameover(self):
+        th = self.th
+        c = self.cell
+        w, h = WIDTH * c, HEIGHT * c
+        self.canvas.create_rectangle(
+            c * 0.8, h * 0.22, w - c * 0.8, h * 0.78,
+            fill=th["C_BG"], outline=th["C_PINK"], width=2, tags="overlay")
+        if self.mode == "multi":
+            won = bool(self.match_result and self.match_result.get("winner") == self.net.nickname)
+            self.canvas.create_text(
+                w / 2, h * 0.34, text="VICTORY!" if won else "ELIMINATED",
+                fill=th["C_CYAN"] if won else th["C_PINK"],
+                font=("Arial", int(c * 0.65), "bold"), tags="overlay")
+            if self.match_result:
+                rank = self.match_result["ranking"]
+                me = self.net.nickname
+                pos = rank.index(me) + 1 if me in rank else "-"
+                msg = f"{pos}위 / {len(rank)}명"
+            else:
+                msg = "결과 대기 중..."
+            self.canvas.create_text(
+                w / 2, h * 0.47, text=msg, fill=th["C_TEXT"],
+                font=("Arial", int(c * 0.6), "bold"), tags="overlay")
+            self.canvas.create_text(
+                w / 2, h * 0.58, text=f"LINES {self.lines}   ATK {self.core.stats['attack']}",
+                fill=th["C_TEXT"], font=("Arial", int(c * 0.42)), tags="overlay")
+            return
+        if self.mode == "sprint":
+            done = self.core.finished
+            self.canvas.create_text(
+                w / 2, h * 0.32, text="SPRINT CLEAR!" if done else "FAILED",
+                fill=th["C_CYAN"] if done else th["C_PINK"],
+                font=("Arial", int(c * 0.65), "bold"), tags="overlay")
+            t = self.last_summary["time_ms"] if self.last_summary else self.clock.ms()
+            self.canvas.create_text(
+                w / 2, h * 0.43, text=fmt_time(t) if done else f"{min(self.lines, SPRINT_LINES)} / {SPRINT_LINES}",
+                fill=th["C_TEXT"], font=("Arial", int(c * 0.8), "bold"), tags="overlay")
+            self.canvas.create_text(
+                w / 2, h * 0.55, text=f"LINES {self.lines}   SCORE {self.score:,}",
+                fill=th["C_TEXT"], font=("Arial", int(c * 0.42)), tags="overlay")
+            best = self.sprint.best_ms()
+            self.canvas.create_text(
+                w / 2, h * 0.64, text=f"BEST {fmt_time(best)}" if best else "BEST --",
+                fill=th["C_PINK"], font=("Arial", int(c * 0.42), "bold"), tags="overlay")
+            return
+        self.canvas.create_text(
+            w / 2, h * 0.30, text="GAME OVER", fill=th["C_PINK"],
+            font=("Arial", int(c * 0.7), "bold"), tags="overlay")
+        self.canvas.create_text(
+            w / 2, h * 0.38, text="TOP 5", fill=th["C_CYAN"],
+            font=("Arial", int(c * 0.45), "bold"), tags="overlay")
+        for i, e in enumerate(self.scores):
+            hit = (i == self.last_rank)
+            self.canvas.create_text(
+                w / 2, h * (0.44 + 0.065 * i),
+                text=f"{i + 1}.  {e['score']:,}",
+                fill=th["C_PINK"] if hit else th["C_TEXT"],
+                font=("Arial", int(c * 0.45), "bold" if hit else "normal"),
+                tags="overlay")
+
+    def draw(self):
+        if self.screen != "game" or self.core is None:
+            return
+        c = self.cell
+        cv = self.canvas
+        cv.delete("all")
+        anim = (self.clearing, self.anim_step) if self.animating else None
+        draw_board(cv, self.core, c, self.th, self.bg_photo, anim)
+        self.update_labels()
+        if self.mode == "multi" and self.core.incoming > 0:       # 받을 방해줄 게이지
+            n = min(self.core.incoming, HEIGHT)
+            cv.create_rectangle(WIDTH * c - 8, (HEIGHT - n) * c, WIDTH * c - 2, HEIGHT * c,
+                                fill="#FF3B3B", outline="#FFB0B0", tags="gauge")
+            cv.create_text(WIDTH * c - 14, (HEIGHT - n) * c - 8, text=str(self.core.incoming),
+                           fill="#FF8080", anchor="e", font=("Arial", int(c * 0.45), "bold"),
+                           tags="gauge")
+
+        # 상태 오버레이
+        text = None
+        if self.game_over:
+            self.draw_gameover()
+        elif self.paused:
+            text = "PAUSED"
+        elif not self.started and not self.counting:
+            text = "READY"
+        if text:
+            cv.create_text(WIDTH * c // 2, HEIGHT * c // 2, text=text,
+                           fill=self.th["C_CYAN"], font=("Arial", int(c * 0.77), "bold"),
+                           tags="overlay")
+        if self.fx.active():                 # 연출은 가장 위에 (조작과 무관하게 표시만)
+            self.fx.draw(cv, c, self.th)
+
+    # ======================================================
+    # 페이지 공통 도우미
+    # ======================================================
+    def lbl(self, parent, text, size=10, bold=False, fg=None, bg=None, **kw):
+        return tk.Label(parent, text=text, bg=bg or self.th["C_PANEL"],
+                        fg=fg or self.th["C_TEXT"], font=self.F(size, bold), **kw)
+
+    def page_header(self, page, title, back=None, back_text="← 메뉴"):
+        th = self.th
+        head = tk.Frame(page, bg=th["C_PANEL"])
+        head.pack(fill="x", padx=12, pady=(10, 4))
+        self.lbl(head, title, 18, True, fg=th["C_CYAN"]).pack(side="left")
+        self.make_button(head, back_text, back or self.show_menu, width=9,
+                         font=self.F(9, True)).pack(side="right")
+        tk.Frame(page, bg=th["C_CYAN"], height=2).pack(fill="x", padx=12)
+        body = tk.Frame(page, bg=th["C_PANEL"])
+        body.pack(fill="both", expand=True, padx=12, pady=8)
+        return body
+
+    def kv_rows(self, parent, rows, size=10):
+        """(항목, 값) 목록을 두 칸 표로 표시"""
+        th = self.th
+        grid = tk.Frame(parent, bg=th["C_PANEL"])
+        grid.pack(fill="x", pady=2)
+        grid.columnconfigure(0, weight=1)
+        for i, (k, v) in enumerate(rows):
+            self.lbl(grid, k, size, anchor="w").grid(row=i, column=0, sticky="w", pady=1)
+            self.lbl(grid, str(v), size, True, fg=th["C_CYAN"], anchor="e").grid(
+                row=i, column=1, sticky="e", pady=1, padx=(12, 0))
+        return grid
+
+    def section(self, parent, text):
+        self.lbl(parent, text, 12, True, fg=self.th["C_PINK"], anchor="w").pack(
+            fill="x", pady=(10, 2))
+        tk.Frame(parent, bg=self.th["C_GRID"], height=1).pack(fill="x", pady=(0, 4))
+
+    # ======================================================
+    # 메인 메뉴
+    # ======================================================
+    def build_menu(self, page):
+        th = self.th
+        s = self.scale
+        self.lbl(page, "NEON", 40, True, fg=th["C_CYAN"]).pack(pady=(int(24 * s), 0))
+        self.lbl(page, "TETRIS", 40, True, fg=th["C_PINK"]).pack()
+        best = self.sprint.best_ms()
+        self.lbl(page, f"BEST {self.best_score():,}   |   SPRINT {fmt_time(best) if best else '--'}"
+                 f"   |   🏆 {len(self.ach.unlocked)}/{len(ACHIEVEMENTS)}",
+                 9).pack(pady=(4, int(14 * s)))
+
+        def resume_text(base, mode):
+            return base + (" (이어하기)" if self.mode == mode and self.started
+                           and not self.game_over else "")
+
+        items = [
+            (resume_text("일반 모드", "classic"), lambda: self.start_mode("classic")),
+            (resume_text("스프린트 모드 (40줄)", "sprint"), lambda: self.start_mode("sprint")),
+            ("기록 및 통계", lambda: self.open_page("stats", self.build_stats, "classic")),
+            ("멀티플레이 (로컬 대전)", self.open_lobby),
+            ("리플레이", lambda: self.open_page("replays", self.build_replays)),
+            ("업적", lambda: self.open_page("achievements", self.build_achievements)),
+            ("스킨 및 테마", lambda: self.open_page("themes", self.build_themes, None)),
+            ("설정", lambda: self.open_page("settings", self.build_settings)),
+        ]
+        for text, cmd in items:
+            b = tk.Button(page, text=text, command=cmd, width=26, bg=th["C_BTN"],
+                          fg=th["C_CYAN"], activebackground=th["C_CYAN"],
+                          activeforeground=th["C_BG"], relief="flat", bd=0,
+                          font=self.F(13, True), pady=int(6 * s), takefocus=0,
+                          cursor="hand2")
+            b.pack(pady=int(4 * s))
+            b.bind("<Enter>", lambda e, w=b: w.config(bg=mix(th["C_BTN"], th["C_CYAN"], 0.25)))
+            b.bind("<Leave>", lambda e, w=b: w.config(bg=th["C_BTN"]))
+        self.lbl(page, f"v{VERSION}   ·   F11 전체화면  ·  Esc 뒤로", 8,
+                 fg=mix(th["C_TEXT"], th["C_PANEL"], 0.45)).pack(side="bottom", pady=8)
+
+    # ======================================================
+    # 기록 및 통계
+    # ======================================================
+    def build_stats(self, page, tab="classic"):
+        th = self.th
+        body = self.page_header(page, "기록 및 통계")
+        tabs = tk.Frame(body, bg=th["C_PANEL"])
+        tabs.pack(fill="x")
+        for key, text in (("classic", "일반 모드"), ("sprint", "스프린트"), ("multi", "멀티"),
+                          ("records", "기록"), ("recent", "최근 플레이")):
+            b = self.make_button(tabs, text, lambda k=key: self.open_page(
+                "stats", self.build_stats, k), width=10, font=self.F(9, True))
+            if key == tab:
+                b.config(bg=th["C_CYAN"], fg=th["C_BG"])
+            b.pack(side="left", padx=2, pady=4)
+
+        sf = ScrollFrame(body, th["C_PANEL"])
+        sf.pack(fill="both", expand=True)
+        inner = sf.inner
+        if tab in ("classic", "sprint", "multi"):
+            self.fill_mode_stats(inner, tab)
+        elif tab == "records":
+            self.fill_records(inner)
+        else:
+            self.fill_recent(inner)
+        sf.finish()
+
+    def fill_mode_stats(self, inner, mode):
+        t = self.stats.totals(mode)
+        mins = t["play_time_ms"] / 60000.0
+        apm = t["actions"] / mins if mins > 0 else 0
+        ppm = t["lines"] / mins if mins > 0 else 0
+        self.section(inner, "요약")
+        rows = [("플레이한 판 수", f"{t['games']:,}")]
+        if mode == "sprint":
+            rows += [("완주 / 실패 / 중단", f"{t['finished']} / {t['fails']} / {t['aborted']}"),
+                     ("최고 기록", fmt_time(t["best_time_ms"]) if t["best_time_ms"] else "--"),
+                     ("기록 갱신 횟수", t["records_broken"])]
+        elif mode == "multi":
+            rows += [("승리 / 탈락 / 중단", f"{t['wins']} / {t['fails']} / {t['aborted']}"),
+                     ("누적 공격 (줄)", f"{t['attack']:,}")]
+        else:
+            rows += [("게임 오버 / 중단", f"{t['fails']} / {t['aborted']}"),
+                     ("최고 점수", f"{t['best_score']:,}")]
+        rows += [("총 플레이 시간", fmt_dur(t["play_time_ms"])),
+                 ("누적 점수", f"{t['score_total']:,}"),
+                 ("삭제한 줄 수", f"{t['lines']:,}"),
+                 ("평균 APM (분당 행동)", f"{apm:.1f}"),
+                 ("평균 PPM (분당 삭제 줄)", f"{ppm:.1f}")]
+        self.kv_rows(inner, rows)
+        self.section(inner, "줄 삭제")
+        self.kv_rows(inner, [("싱글", t["singles"]), ("더블", t["doubles"]),
+                             ("트리플", t["triples"]), ("테트리스", t["tetrises"]),
+                             ("퍼펙트 클리어", t["pcs"]), ("최고 콤보", t["max_combo"]),
+                             ("최고 Back-to-Back 연속", t["max_b2b"])])
+        self.section(inner, "T-스핀")
+        self.kv_rows(inner, [("T-스핀 (정식)", t["tspin"]),
+                             ("  └ 싱글 / 더블 / 트리플",
+                              f"{t['tspin_single']} / {t['tspin_double']} / {t['tspin_triple']}"),
+                             ("  └ 0줄", t["tspin_zero"]),
+                             ("T-스핀 미니", t["tspin_mini"])])
+        self.section(inner, "드롭")
+        self.kv_rows(inner, [("총 드롭 거리 (칸)", f"{t['drop_dist']:,}"),
+                             ("소프트 드롭 (칸)", f"{t['soft_drops']:,}"),
+                             ("하드 드롭 (회)", f"{t['hard_drops']:,}")])
+        self.section(inner, "블록별 사용 횟수")
+        self.piece_bars(inner, t["pieces"])
+
+    def piece_bars(self, parent, counts):
+        th = self.th
+        top = max(counts) if counts and max(counts) > 0 else 1
+        for i, n in enumerate(counts):
+            row = tk.Frame(parent, bg=th["C_PANEL"])
+            row.pack(fill="x", pady=1)
+            self.lbl(row, PIECE_NAMES[i], 10, True, fg=th["COLORS"][i], width=2).pack(side="left")
+            bar = tk.Frame(row, bg=th["C_BTN"], height=10)
+            bar.pack(side="left", fill="x", expand=True, padx=6)
+            fill = tk.Frame(bar, bg=th["COLORS"][i])
+            fill.place(relx=0, rely=0, relwidth=n / top, relheight=1)
+            self.lbl(row, f"{n:,}", 10, width=7, anchor="e").pack(side="right")
+
+    def fill_records(self, inner):
+        th = self.th
+        self.section(inner, "일반 모드 TOP 5")
+        if self.scores:
+            self.kv_rows(inner, [(f"{i + 1}위   {e['date']}", f"{e['score']:,}점")
+                                 for i, e in enumerate(self.scores)])
+        else:
+            self.lbl(inner, "아직 기록이 없어요.", 10, anchor="w").pack(fill="x")
+        self.section(inner, "스프린트 최고 기록 (빠른 순)")
+        if self.sprint.best:
+            self.kv_rows(inner, [(f"{i + 1}위   {e.get('date', '')[:16]}   APM {e.get('apm', 0)}",
+                                  fmt_time(e["time_ms"]))
+                                 for i, e in enumerate(self.sprint.best)])
+        else:
+            self.lbl(inner, "아직 완주 기록이 없어요.", 10, anchor="w").pack(fill="x")
+        self.section(inner, "스프린트 최근 기록 (시간순)")
+        if self.sprint.recent:
+            self.kv_rows(inner, [(e.get("date", "")[:16], fmt_time(e["time_ms"]))
+                                 for e in self.sprint.recent])
+        else:
+            self.lbl(inner, "-", 10, anchor="w").pack(fill="x")
+
+    def fill_recent(self, inner):
+        self.section(inner, f"최근 플레이 (최대 {MAX_HISTORY}판 보관)")
+        hist = list(reversed(self.stats.data["history"]))[:40]
+        if not hist:
+            self.lbl(inner, "아직 플레이 기록이 없어요.", 10, anchor="w").pack(fill="x")
+            return
+        names = {"cleared": "완주", "gameover": "게임오버", "aborted": "중단"}
+        rows = []
+        for h in hist:
+            mode = "스프린트" if h.get("mode") == "sprint" else "일반"
+            if h.get("mode") == "sprint" and h.get("outcome") == "cleared":
+                val = fmt_time(h.get("time_ms"))
+            else:
+                val = f"{h.get('score', 0):,}점 · {h.get('lines', 0)}줄"
+            rows.append((f"{str(h.get('date', ''))[:16]}  {mode}  {names.get(h.get('outcome'), '')}", val))
+        self.kv_rows(inner, rows, 9)
+
+    # ======================================================
+    # 결과(상세 통계) 화면
+    # ======================================================
+    def build_results(self, page, s):
+        th = self.th
+        sprint = s["mode"] == "sprint"
+        if s["mode"] == "multi":
+            title = "VICTORY!" if s["outcome"] == "win" else "ELIMINATED"
+        elif s["outcome"] == "cleared":
+            title = "SPRINT CLEAR!"
+        elif s["outcome"] == "gameover":
+            title = "SPRINT FAILED" if sprint else "GAME OVER"
+        else:
+            title = "PLAY RESULT"
+        body = self.page_header(page, title, back=self.goto_game, back_text="← 게임")
+
+        bar = tk.Frame(body, bg=th["C_PANEL"])
+        bar.pack(side="bottom", fill="x", pady=(6, 0))
+        if s.get("replay"):
+            self.make_button(bar, "🎬 리플레이", lambda: self.open_page(
+                "replay_view", self.build_replay_view, s["replay"]), width=12,
+                font=self.F(10, True)).pack(side="left", padx=3)
+        self.make_button(bar, "▶ 다시 시작", self.play_again, width=12,
+                         font=self.F(10, True)).pack(side="left", padx=3)
+        self.make_button(bar, "☰ 메뉴", self.show_menu, width=8,
+                         font=self.F(10, True)).pack(side="right", padx=3)
+
+        if s.get("record"):
+            txt = "🎉 NEW RECORD!" if s["record"] == "broken" else "🎉 첫 완주 기록!"
+            self.lbl(body, txt, 16, True, fg="#FFEA00").pack(pady=(0, 4))
+        if sprint and s["outcome"] == "cleared":
+            self.lbl(body, fmt_time(s["time_ms"]), 30, True, fg=th["C_CYAN"]).pack()
+        elif sprint:
+            self.lbl(body, f"{min(s['lines'], SPRINT_LINES)} / {SPRINT_LINES} 줄", 24, True,
+                     fg=th["C_PINK"]).pack()
+        elif s["mode"] == "multi":
+            rank = s.get("rank")
+            total = len(s.get("ranking") or [])
+            self.lbl(body, f"{rank}위 / {total}명" if rank else "결과 집계 중", 26, True,
+                     fg=th["C_CYAN"] if s["outcome"] == "win" else th["C_PINK"]).pack()
+        else:
+            self.lbl(body, f"{s['score']:,}", 30, True, fg=th["C_CYAN"]).pack()
+            if self.last_rank is not None and self.last_rank == 0 and s["outcome"] == "gameover":
+                self.lbl(body, "🎉 TOP 5 신기록!", 11, True, fg=th["C_PINK"]).pack()
+
+        sf = ScrollFrame(body, th["C_PANEL"])
+        sf.pack(fill="both", expand=True)
+        inner = sf.inner
+        st = s["stats"]
+        self.section(inner, "요약")
+        self.kv_rows(inner, [("총 플레이 시간", fmt_time(s["time_ms"])),
+                             ("총 점수", f"{s['score']:,}"),
+                             ("삭제한 줄 수", f"{s['lines']}"),
+                             ("평균 APM (분당 행동)", f"{s['apm']:.1f}"),
+                             ("PPM (분당 삭제 줄)", f"{s['ppm']:.1f}")])
+        self.section(inner, "줄 삭제")
+        self.kv_rows(inner, [("싱글", st["singles"]), ("더블", st["doubles"]),
+                             ("트리플", st["triples"]), ("테트리스", st["tetrises"]),
+                             ("퍼펙트 클리어", st["pcs"]), ("최고 콤보", st["max_combo"]),
+                             ("최고 Back-to-Back 연속", st["max_b2b"])])
+        self.section(inner, "T-스핀")
+        self.kv_rows(inner, [("T-스핀 (정식)", st["tspin"]),
+                             ("  └ 싱글 / 더블 / 트리플",
+                              f"{st['tspin_single']} / {st['tspin_double']} / {st['tspin_triple']}"),
+                             ("  └ 0줄", st["tspin_zero"]),
+                             ("T-스핀 미니", st["tspin_mini"])])
+        self.section(inner, "드롭")
+        self.kv_rows(inner, [("총 드롭 거리 (칸)", f"{st['drop_dist']:,}"),
+                             ("소프트 드롭 (칸)", f"{st['soft_drops']:,}"),
+                             ("하드 드롭 (회)", f"{st['hard_drops']:,}")])
+        self.section(inner, "블록별 사용 횟수")
+        self.piece_bars(inner, st["pieces"])
+        if s.get("new_ach"):
+            self.section(inner, "🏆 새로 달성한 업적")
+            for n in s["new_ach"]:
+                self.lbl(inner, "• " + n, 10, True, fg=th["C_CYAN"], anchor="w").pack(fill="x")
+        if s["mode"] == "multi":
+            self.section(inner, "대전")
+            self.kv_rows(inner, [("누적 공격 (줄)", st["attack"])])
+            if s.get("ranking"):
+                self.section(inner, "순위")
+                self.kv_rows(inner, [(f"{i + 1}위", n) for i, n in enumerate(s["ranking"])])
+        if sprint and self.sprint.best:
+            self.section(inner, "스프린트 순위")
+            self.kv_rows(inner, [(f"{i + 1}위   {e.get('date', '')[:16]}", fmt_time(e["time_ms"]))
+                                 for i, e in enumerate(self.sprint.best[:5])])
+        elif not sprint and self.scores:
+            self.section(inner, "TOP 5")
+            self.kv_rows(inner, [(f"{i + 1}위   {e['date']}", f"{e['score']:,}점")
+                                 for i, e in enumerate(self.scores)])
+        sf.finish()
+
+    def play_again(self):
+        if self.mode == "multi":             # 대전은 대기실로 돌아가 다시 준비
+            if self.net.connected:
+                self.open_page("waiting", self.build_waiting)
+            else:
+                self.open_lobby()
+            return
+        self.goto_game()
+        self.restart()
+
+    # ======================================================
+    # 리플레이 목록 / 재생 화면
+    # ======================================================
+    @staticmethod
+    def replay_title(meta):
+        mode = "스프린트" if meta.get("mode") == "sprint" else "일반"
+        outcome = meta.get("outcome")
+        if meta.get("mode") == "sprint":
+            res = (f"완주 {fmt_time(meta.get('time_ms'))}" if outcome == "cleared"
+                   else f"{'실패' if outcome == 'gameover' else '중단'} {meta.get('lines', 0)}/{SPRINT_LINES}줄")
+        else:
+            res = f"{meta.get('score', 0):,}점 · {meta.get('lines', 0)}줄" + \
+                  (" (중단)" if outcome == "aborted" else "")
+        return f"{str(meta.get('date', ''))[:16]}   {mode}   {res}   [{fmt_dur(meta.get('duration_ms', 0))}]"
+
+    def build_replays(self, page):
+        th = self.th
+        body = self.page_header(page, "리플레이")
+        items = self.replays.listing()
+        self.lbl(body, f"저장된 리플레이 {len(items)}개 (최대 {MAX_REPLAYS}개, 오래된 것부터 자동 삭제)",
+                 9).pack(anchor="w")
+        frame = tk.Frame(body, bg=th["C_PANEL"])
+        bar = tk.Frame(body, bg=th["C_PANEL"])
+        bar.pack(side="bottom", fill="x", pady=(6, 0))
+        frame.pack(fill="both", expand=True, pady=4)
+        sb = tk.Scrollbar(frame, orient="vertical")
+        lb = tk.Listbox(frame, bg=th["C_BG"], fg=th["C_TEXT"], selectbackground=th["C_CYAN"],
+                        selectforeground=th["C_BG"], highlightthickness=1,
+                        highlightbackground=th["C_CYAN"], activestyle="none",
+                        font=self.F(10), yscrollcommand=sb.set, exportselection=False)
+        sb.config(command=lb.yview)
+        sb.pack(side="right", fill="y")
+        lb.pack(side="left", fill="both", expand=True)
+        for name, meta in items:
+            lb.insert("end", self.replay_title(meta))
+        if not items:
+            lb.insert("end", "  아직 리플레이가 없어요. 게임을 한 판 해 보세요!")
+
+        def selected():
+            sel = lb.curselection()
+            if not sel or not items:
+                return None
+            return items[sel[0]][0]
+
+        def play():
+            n = selected()
+            if n:
+                self.open_page("replay_view", self.build_replay_view, n)
+
+        def delete():
+            n = selected()
+            if n and messagebox.askyesno("리플레이 삭제", "선택한 리플레이를 삭제할까요?"):
+                self.replays.delete(n)
+                self.open_page("replays", self.build_replays)
+
+        self.make_button(bar, "▶ 재생", play, width=10, font=self.F(10, True)).pack(side="left", padx=3)
+        self.make_button(bar, "🗑 삭제", delete, width=10, font=self.F(10, True)).pack(side="left", padx=3)
+        lb.bind("<Double-Button-1>", lambda e: play())
+
+    def build_calib(self, page):
+        view = CalibView(self, page)
+        self.page_closer = view.close
+        self.page_key = view.on_key
+
+    def build_replay_view(self, page, name):
+        data = self.replays.load(name)
+        if data is None:
+            body = self.page_header(page, "리플레이", back=lambda: self.open_page(
+                "replays", self.build_replays), back_text="← 목록")
+            self.lbl(body, "리플레이 파일을 읽을 수 없어요.", 11).pack(pady=20)
+            return
+        view = ReplayView(self, page, name, data)
+        self.page_closer = view.close
+        self.page_key = view.on_key
+        self.page_builder = ("replay_view", self.build_replay_view, (name,))
+
+    # ======================================================
+    # 업적
+    # ======================================================
+    def build_achievements(self, page):
+        th = self.th
+        body = self.page_header(page, "업적")
+        metrics = metrics_from_stats(self.stats)
+        done = sum(1 for a in ACHIEVEMENTS if a[0] in self.ach.unlocked)
+        self.lbl(body, f"달성 {done} / {len(ACHIEVEMENTS)}", 11, True, fg=th["C_PINK"]).pack(anchor="w")
+        sf = ScrollFrame(body, th["C_PANEL"])
+        sf.pack(fill="both", expand=True, pady=4)
+        dim = mix(th["C_TEXT"], th["C_PANEL"], 0.55)
+        order = sorted(ACHIEVEMENTS, key=lambda a: a[0] not in self.ach.unlocked)  # 달성한 것 먼저
+        for ach in order:
+            got = ach[0] in self.ach.unlocked
+            ratio, text = self.ach.progress(ach, metrics)
+            row = tk.Frame(sf.inner, bg=th["C_BTN"] if got else th["C_PANEL"],
+                           highlightthickness=1,
+                           highlightbackground=th["C_CYAN"] if got else th["C_GRID"])
+            row.pack(fill="x", pady=3, padx=2)
+            self.lbl(row, "🏆" if got else "🔒", 16, bg=row["bg"]).pack(side="left", padx=8)
+            mid = tk.Frame(row, bg=row["bg"])
+            mid.pack(side="left", fill="x", expand=True, pady=4)
+            self.lbl(mid, ach[1], 11, True, fg=th["C_CYAN"] if got else dim,
+                     bg=row["bg"], anchor="w").pack(fill="x")
+            self.lbl(mid, ach[2], 9, fg=th["C_TEXT"] if got else dim,
+                     bg=row["bg"], anchor="w").pack(fill="x")
+            trough = tk.Frame(mid, bg=th["C_BG"], height=6)
+            trough.pack(fill="x", pady=(3, 0), padx=(0, 8))
+            fill = tk.Frame(trough, bg=th["C_CYAN"] if got else th["C_PINK"])
+            fill.place(relx=0, rely=0, relwidth=ratio, relheight=1)
+            right = f"{self.ach.unlocked[ach[0]]}\n달성" if got else f"{int(ratio * 100)}%\n{text}"
+            self.lbl(row, right, 8, fg=th["C_TEXT"] if got else dim, bg=row["bg"],
+                     justify="right").pack(side="right", padx=8)
+        sf.finish()
+
+    # ======================================================
+    # 스킨 및 테마 (미리보기 / 적용 / 커스텀)
+    # ======================================================
+    PREVIEW_ROWS = ["..........", "...JJJ....", ".....J.ZZ.", "TT..OOSSZZ",
+                    "TTTLOOSS.I", "ZZTLLLJJJI", "OOZZLIJSSI", "OOIIIISSTI"]
+
+    def draw_theme_preview(self, cv, th, cell=22):
+        cv.delete("all")
+        gcol = th["C_GRID"]
+        for i in range(1, WIDTH):
+            cv.create_line(i * cell, 0, i * cell, 10 * cell, fill=gcol)
+        for j in range(1, 10):
+            cv.create_line(0, j * cell, WIDTH * cell, j * cell, fill=gcol)
+        for r, row in enumerate(self.PREVIEW_ROWS):
+            y = r + 2
+            for x, ch in enumerate(row):
+                if ch != "." and ch in PIECE_NAMES:
+                    v = PIECE_NAMES.index(ch) + 1
+                    draw_cell(cv, x * cell + 1, y * cell + 1, (x + 1) * cell - 1,
+                              (y + 1) * cell - 1, cell_color(th, v), th)
+        # 고스트 + 내려오는 T 블록
+        tcolor = th["COLORS"][5]
+        for (cx, cy) in ((4, 0), (3, 1), (4, 1), (5, 1)):
+            draw_cell(cv, cx * cell + 1, cy * cell + 1, (cx + 1) * cell - 1,
+                      (cy + 1) * cell - 1, tcolor, th)
+        for (cx, cy) in ((4, 8), (3, 9), (4, 9), (5, 9)):
+            if cy < 10:
+                cv.create_rectangle(cx * cell + 2, cy * cell + 2, (cx + 1) * cell - 2,
+                                    (cy + 1) * cell - 2, outline=tcolor, width=2, dash=(3, 3))
+
+    def build_themes(self, page, sel=None):
+        th = self.th
+        sel = sel or self.theme_name
+        names = THEME_ORDER + [CUSTOM_NAME]
+        pth = build_theme(sel, self.custom_theme)
+        body = self.page_header(page, "스킨 및 테마")
+
+        left = tk.Frame(body, bg=th["C_PANEL"])
+        left.pack(side="left", fill="y", padx=(0, 10))
+        for n in names:
+            mark = "✔ " if n == self.theme_name else "   "
+            b = self.make_button(left, mark + n, lambda x=n: self.open_page(
+                "themes", self.build_themes, x), width=16, font=self.F(10, True), pady=5)
+            if n == sel:
+                b.config(bg=th["C_CYAN"], fg=th["C_BG"])
+            b.pack(pady=2)
+
+        right = tk.Frame(body, bg=th["C_PANEL"])
+        right.pack(side="left", fill="both", expand=True)
+        cell = max(16, int(22 * self.scale))
+        self.lbl(right, f"미리보기 - {sel}", 11, True, fg=th["C_PINK"]).pack(anchor="w")
+        cv = tk.Canvas(right, width=WIDTH * cell, height=10 * cell, bg=pth["C_BG"],
+                       highlightthickness=2, highlightbackground=pth["C_CYAN"])
+        cv.pack(pady=4)
+        self.draw_theme_preview(cv, pth, cell)
+
+        ui = tk.Frame(right, bg=pth["C_PANEL"], highlightthickness=1,
+                      highlightbackground=pth["C_GRID"])
+        ui.pack(fill="x", pady=4)
+        tk.Label(ui, text="SCORE 12,340", bg=pth["C_PANEL"], fg=pth["C_TEXT"],
+                 font=self.F(10, True)).pack(side="left", padx=8, pady=4)
+        tk.Label(ui, text="BEST", bg=pth["C_PANEL"], fg=pth["C_PINK"],
+                 font=self.F(10, True)).pack(side="left", padx=4)
+        tk.Label(ui, text="NEXT", bg=pth["C_PANEL"], fg=pth["C_CYAN"],
+                 font=self.F(10, True)).pack(side="left", padx=4)
+        tk.Label(ui, text=f"스타일: {pth['style']}", bg=pth["C_PANEL"], fg=pth["C_TEXT"],
+                 font=self.F(8)).pack(side="right", padx=8)
+
+        if sel == CUSTOM_NAME:
+            self.build_custom_editor(right, pth)
+        applied = sel == self.theme_name
+        self.make_button(right, "✔ 사용 중" if applied else "이 테마 적용", lambda: self.apply_theme(sel),
+                         width=16, font=self.F(11, True), pady=5).pack(pady=8)
+        if applied:
+            right.winfo_children()[-1].config(state="disabled")
+
+    def build_custom_editor(self, parent, pth):
+        th = self.th
+        self.lbl(parent, "블록 색 직접 지정 (눌러서 색 선택)", 9, True, fg=th["C_PINK"]).pack(anchor="w")
+        row = tk.Frame(parent, bg=th["C_PANEL"])
+        row.pack(fill="x", pady=3)
+        for i in range(7):
+            col = pth["COLORS"][i]
+            fg = "#000000" if sum(int(col[j:j + 2], 16) for j in (1, 3, 5)) > 380 else "#FFFFFF"
+            tk.Button(row, text=PIECE_NAMES[i], width=3, bg=col, fg=fg, relief="flat",
+                      font=self.F(10, True), takefocus=0, cursor="hand2",
+                      command=lambda k=i: self.pick_custom_color(k)).pack(side="left", padx=2)
+        base_row = tk.Frame(parent, bg=th["C_PANEL"])
+        base_row.pack(fill="x", pady=3)
+        self.lbl(base_row, "배경/UI/블록 스타일 기준:", 9).pack(side="left")
+        var = tk.StringVar(value=self.custom_theme["base"])
+
+        def changed(*_):
+            self.custom_theme["base"] = var.get()
+            self.custom_theme = sanitize_custom(self.custom_theme)
+            self.save_settings()
+            self.open_page("themes", self.build_themes, CUSTOM_NAME)
+
+        om = tk.OptionMenu(base_row, var, *THEME_ORDER, command=changed)
+        om.config(bg=th["C_BTN"], fg=th["C_CYAN"], relief="flat", highlightthickness=0,
+                  font=self.F(9), takefocus=0)
+        om.pack(side="left", padx=4)
+        self.make_button(parent, "색 기본값으로", self.reset_custom_colors, width=14,
+                         font=self.F(9, True)).pack(anchor="w", pady=2)
+
+    def pick_custom_color(self, i):
+        cur = self.custom_theme["colors"][i]
+        res = colorchooser.askcolor(color=cur, title=f"{PIECE_NAMES[i]} 블록 색")
+        if res and res[1]:
+            self.custom_theme["colors"][i] = norm_color(res[1], cur)
+            self.save_settings()
+            if self.theme_name == CUSTOM_NAME:
+                self.th = build_theme(CUSTOM_NAME, self.custom_theme)
+                self.rebuild_game_ui()
+            self.open_page("themes", self.build_themes, CUSTOM_NAME)
+
+    def reset_custom_colors(self):
+        base = self.custom_theme["base"]
+        self.custom_theme["colors"] = list(THEMES[base]["COLORS"])
+        self.save_settings()
+        if self.theme_name == CUSTOM_NAME:
+            self.th = build_theme(CUSTOM_NAME, self.custom_theme)
+            self.rebuild_game_ui()
+        self.open_page("themes", self.build_themes, CUSTOM_NAME)
+
+    def apply_theme(self, name):
+        self.theme_name = name
+        self.th = build_theme(name, self.custom_theme)
+        self.root.configure(bg=self.th["C_PANEL"])
+        self.rebuild_game_ui()
+        self.save_settings()
+        self.refresh_page()
+
+    # ======================================================
+    # 설정 (소리 / 연출 / 게임)
+    # ======================================================
+    def toggle_row(self, parent, label, get, set_cb, enabled=True):
+        th = self.th
+        row = tk.Frame(parent, bg=th["C_PANEL"])
+        row.pack(fill="x", pady=3)
+        self.lbl(row, label, 10, anchor="w").pack(side="left")
+        btn = self.make_button(row, "", lambda: None, width=8, font=self.F(10, True))
+
+        def paint():
+            on = get()
+            btn.config(text="ON" if on else "OFF",
+                       bg=th["C_CYAN"] if on else th["C_BTN"],
+                       fg=th["C_BG"] if on else th["C_CYAN"])
+
+        def click():
+            set_cb(not get())
+            paint()
+
+        btn.config(command=click, state="normal" if enabled else "disabled")
+        btn.pack(side="right")
+        paint()
+        return btn
+
+    def slider_row(self, parent, label, value, on_release, enabled=True, lo=0, hi=100):
+        th = self.th
+        row = tk.Frame(parent, bg=th["C_PANEL"])
+        row.pack(fill="x", pady=3)
+        self.lbl(row, label, 10, anchor="w").pack(side="left")
+        sc = tk.Scale(row, from_=lo, to=hi, orient="horizontal", length=int(200 * self.scale),
+                      bg=th["C_PANEL"], fg=th["C_TEXT"], troughcolor=th["C_BTN"],
+                      activebackground=th["C_CYAN"], highlightthickness=0, bd=0,
+                      font=self.F(8), takefocus=0, state="normal" if enabled else "disabled")
+        sc.set(value)
+        sc.pack(side="right")
+        sc.bind("<ButtonRelease-1>", lambda e: on_release(int(sc.get())))
+        return sc
+
+    def build_settings(self, page):
+        th = self.th
+        body = self.page_header(page, "설정")
+        sf = ScrollFrame(body, th["C_PANEL"])
+        sf.pack(fill="both", expand=True)
+        inner = sf.inner
+
+        self.section(inner, "🔊 소리")
+        if not (SOUND_OK or WINMM):
+            self.lbl(inner, "이 환경에서는 소리를 지원하지 않아요 (Windows 전용). 게임은 소리 없이 정상 동작합니다.",
+                     8, fg=th["C_PINK"], wraplength=int(420 * self.scale), justify="left",
+                     anchor="w").pack(fill="x")
+        self.toggle_row(inner, "배경 음악", lambda: self.bgm_on, self.set_bgm_on,
+                        enabled=WINMM is not None)
+
+        def bgm_vol(v):
+            self.bgm_vol = v
+            self.audio.set_bgm_volume(v)
+            self.save_settings()
+        self.slider_row(inner, "배경 음악 볼륨", self.bgm_vol, bgm_vol, enabled=WINMM is not None)
+        self.toggle_row(inner, "효과음", lambda: self.sound_on, self.set_sfx_on, enabled=SOUND_OK)
+
+        def sfx_vol(v):
+            self.sfx_vol = v
+            self.audio.set_sfx_volume(v)
+            self.save_settings()
+            self.audio._until = 0.0
+            self.audio.play("clear")          # 바뀐 볼륨 들어보기
+        self.slider_row(inner, "효과음 볼륨", self.sfx_vol, sfx_vol, enabled=SOUND_OK)
+        self.lbl(inner, "볼륨은 슬라이더에서 손을 뗄 때 적용돼요. music 폴더에 menu.wav / game.wav 를 넣으면 "
+                 "내 음악으로 바꿀 수 있어요.", 8, fg=mix(th["C_TEXT"], th["C_PANEL"], 0.4),
+                 wraplength=int(420 * self.scale), justify="left", anchor="w").pack(fill="x")
+
+        self.section(inner, "✨ 연출 효과")
+
+        def setter(attr):
+            def f(v):
+                setattr(self, attr, v)
+                self.sync_fx_flags()
+                self.save_settings()
+            return f
+        self.toggle_row(inner, "줄 삭제 파티클", lambda: self.fx_particles, setter("fx_particles"))
+        self.toggle_row(inner, "콤보 / 테트리스 / T-스핀 연출", lambda: self.fx_combo, setter("fx_combo"))
+        self.toggle_row(inner, "퍼펙트 클리어 연출", lambda: self.fx_perfect, setter("fx_perfect"))
+
+        self.section(inner, "🎚 감도 조절 (단위 ms, 작을수록 빠름)")
+        for key, label in (("das", "좌우 반복 시작 (DAS)"), ("arr", "좌우 반복 간격 (ARR)"),
+                           ("soft_delay", "아래키 반복 시작"), ("soft_arr", "아래키 반복 간격")):
+            lo, hi = SENS_RANGE[key]
+            self.slider_row(inner, label, self.sens[key],
+                            lambda v, k=key: self.set_sens(k, v), lo=lo, hi=hi)
+        row = tk.Frame(inner, bg=th["C_PANEL"])
+        row.pack(fill="x", pady=3)
+        self.lbl(row, "내게 맞는 감도 찾기 (테스트)", 10, anchor="w").pack(side="left")
+        self.make_button(row, "🎯 감도 찾기", lambda: self.open_page("calib", self.build_calib),
+                         width=12, font=self.F(10, True)).pack(side="right")
+        row = tk.Frame(inner, bg=th["C_PANEL"])
+        row.pack(fill="x", pady=3)
+        self.lbl(row, "감도 기본값으로", 10, anchor="w").pack(side="left")
+        self.make_button(row, "초기화", self.reset_sens, width=8,
+                         font=self.F(10, True)).pack(side="right")
+
+        self.section(inner, "🎮 게임")
+        self.toggle_row(inner, "레벨업 모드 (일반 모드)", lambda: self.level_mode, self.set_level_mode)
+        row = tk.Frame(inner, bg=th["C_PANEL"])
+        row.pack(fill="x", pady=3)
+        self.lbl(row, "조작키", 10, anchor="w").pack(side="left")
+        self.make_button(row, "조작키 변경", self.open_key_settings, width=12,
+                         font=self.F(10, True)).pack(side="right")
+        sf.finish()
+
+    # ======================================================
+    # 멀티플레이 (로컬 네트워크 대전)
+    # ======================================================
+    def in_match(self):
+        """내가 아직 살아서 대전 중인가"""
+        return (self.mode == "multi" and self.net_in_match and not self.game_over
+                and self.core is not None)
+
+    def new_game_button(self):
+        if self.in_match():
+            self.status.config(text="대전 중에는 새 게임을 할 수 없어요.")
+            return
+        if self.mode == "multi":                 # 끝난 대전 → 일반 모드로 돌아감
+            self.leave_match()
+            self.mode = "classic"
+            self.update_mode_widgets()
+        self.restart()
+
+    # ---------------- 이벤트 처리 (네트워크 스레드 → 화면) ----------------
+    def start_net_poll(self):
+        if self.net_job is None:
+            self.net_job = self.root.after(50, self.net_tick)
+
+    def net_tick(self):
+        self.net_job = None
+        while True:
+            try:
+                ev = self.net.events.get_nowait()
+            except queue.Empty:
+                break
+            self.on_net_event(ev)
+        if self.net.connected or self.screen in ("lobby", "waiting"):
+            self.net_job = self.root.after(50, self.net_tick)
+
+    def on_net_event(self, ev):
+        k = ev.get("type")
+        me = self.net.nickname
+        if k == "ROOMS":
+            self.fill_rooms(ev.get("rooms", []))
+        elif k == "STATUS":
+            self.set_net_status(ev.get("text", ""))
+        elif k == "CONNECTED":
+            if self.screen == "lobby":
+                self.open_page("waiting", self.build_waiting)
+        elif k == "JOIN_FAIL":
+            self.set_net_status("입장 실패: " + str(ev.get("reason", "")))
+            self.net.leave()
+        elif k == "PLAYER_LIST":
+            self.players = ev.get("list", [])
+            if self.screen == "waiting":
+                self.refresh_waiting()
+        elif k == "RULES":
+            self.room_rules = sanitize_rules(ev.get("rules"))
+            self.room_limits = sanitize_limits(ev.get("limits"))
+            self.room_rules_set = True
+            if self.screen == "waiting":
+                self.refresh_waiting()
+        elif k == "START":
+            self.begin_multiplayer(ev["seed"], ev.get("players", []), ev.get("rules"),
+                                   ev.get("limits"))
+        elif k == "ATTACK":
+            if self.in_match():
+                n = int(ev.get("lines", 0))
+                self.core.incoming = min(HEIGHT, self.core.incoming + n)
+                self.last_attacker = ev.get("from")
+                self.status.config(text=f"⚠️ {self.last_attacker} 에게 {n}줄 공격 받음!")
+                self.draw()
+        elif k == "ELIMINATED":
+            pid = ev.get("id")
+            self.dead_ids.add(pid)
+            self.alive_now = int(ev.get("left", self.alive_now))
+            if self.target_mode == pid:
+                self.target_mode = "RANDOM"
+                self.update_target_button()
+            self.spec_ensure()
+            if self.screen == "game" and self.mode == "multi" and pid != me:
+                self.status.config(text=f"💀 {pid} 탈락! (남은 {self.alive_now}명)")
+                self.draw()
+        elif k == "BOARD":
+            if self.mode == "multi" and ev.get("id") == self.spec_target:
+                d = self.parse_board(ev)
+                if d:
+                    self.spec_data = d
+                    self.draw_spec()
+        elif k == "RESULT":
+            self.handle_match_result(ev)
+        elif k in ("ROOM_CLOSED", "DISCONNECTED"):
+            self.on_net_lost(k)
+
+    def on_net_lost(self, kind):
+        """방이 닫혔거나 연결이 끊김"""
+        if self.mode == "multi" and self.net_in_match:
+            self.net_in_match = False
+            if not self.game_over:
+                self.end_game()
+            self.status.config(text="연결이 끊어졌어요. 대전이 종료됐어요.")
+            self.schedule_results(1500)
+            return
+        if self.screen == "waiting":
+            self.open_lobby("방이 닫혔거나 연결이 끊어졌어요.")
+
+    # ---------------- 로비 / 대기실 화면 ----------------
+    def open_lobby(self, notice=""):
+        self.net.flush()
+        self.open_page("lobby", self.build_lobby)
+        self.start_net_poll()
+        if notice:
+            self.set_net_status(notice)
+        else:
+            self.refresh_rooms()
+
+    def set_net_status(self, text):
+        lab = self.lobby_refs.get("status")
+        if lab is not None and self.screen in ("lobby", "waiting"):
+            try:
+                lab.config(text=text)
+            except Exception:
+                pass
+
+    def make_entry(self, parent, text, width=18):
+        th = self.th
+        e = tk.Entry(parent, width=width, bg=th["C_BG"], fg=th["C_TEXT"],
+                     insertbackground=th["C_CYAN"], relief="flat", font=self.F(10))
+        e.insert(0, text)
+        return e
+
+    def build_lobby(self, page):
+        th = self.th
+        body = self.page_header(page, "멀티플레이 로비")
+        refs = {}
+        self.lobby_refs = refs
+        self.lbl(body, "같은 공유기(와이파이)에 연결된 PC끼리 대전해요. 방화벽에서 UDP 9998 / TCP 9999 를 허용해야 해요.",
+                 8, fg=mix(th["C_TEXT"], th["C_PANEL"], 0.35), wraplength=int(560 * self.scale),
+                 justify="left", anchor="w").pack(fill="x")
+
+        self.section(body, "내 닉네임")
+        row = tk.Frame(body, bg=th["C_PANEL"])
+        row.pack(fill="x")
+        refs["nick"] = self.make_entry(row, self.net.nickname)
+        refs["nick"].pack(side="left", padx=(0, 6))
+        self.make_button(row, "저장", self.save_nickname, width=6, font=self.F(9, True)).pack(side="left")
+
+        self.section(body, "🌐 온라인 대전 (와이파이 달라도 OK)")
+        row = tk.Frame(body, bg=th["C_PANEL"])
+        row.pack(fill="x")
+        self.make_button(row, "온라인 방 만들기", self.make_online_room, width=16,
+                         font=self.F(9, True)).pack(side="left", padx=(0, 10))
+        refs["code"] = self.make_entry(row, "", 9)
+        refs["code"].pack(side="left", padx=(0, 4))
+        self.make_button(row, "코드로 접속", self.join_online, width=11,
+                         font=self.F(9, True)).pack(side="left")
+
+        self.section(body, "방 만들기 (방장, 같은 와이파이)")
+        row = tk.Frame(body, bg=th["C_PANEL"])
+        row.pack(fill="x")
+        refs["rname"] = self.make_entry(row, f"{self.net.nickname}의 방", 22)
+        refs["rname"].pack(side="left", padx=(0, 6))
+        self.make_button(row, "방 만들기", self.make_room, width=10, font=self.F(9, True)).pack(side="left")
+
+        self.section(body, "방 찾기")
+        bar = tk.Frame(body, bg=th["C_PANEL"])
+        bar.pack(side="bottom", fill="x", pady=(6, 0))
+        refs["ip"] = self.make_entry(bar, "", 16)
+        refs["ip"].pack(side="left", padx=(0, 4))
+        self.make_button(bar, "IP로 접속", self.join_by_ip, width=9, font=self.F(9, True)).pack(side="left")
+        self.make_button(bar, "새로고침", self.refresh_rooms, width=8, font=self.F(9, True)).pack(side="right")
+        self.make_button(bar, "선택한 방 접속", self.join_selected, width=13,
+                         font=self.F(9, True)).pack(side="right", padx=4)
+        refs["status"] = self.lbl(body, "", 9, fg=th["C_PINK"], anchor="w")
+        refs["status"].pack(side="bottom", fill="x")
+        frame = tk.Frame(body, bg=th["C_PANEL"])
+        frame.pack(fill="both", expand=True)
+        sb = tk.Scrollbar(frame, orient="vertical")
+        lb = tk.Listbox(frame, bg=th["C_BG"], fg=th["C_TEXT"], selectbackground=th["C_CYAN"],
+                        selectforeground=th["C_BG"], highlightthickness=1,
+                        highlightbackground=th["C_CYAN"], activestyle="none",
+                        font=self.F(10), yscrollcommand=sb.set, exportselection=False)
+        sb.config(command=lb.yview)
+        sb.pack(side="right", fill="y")
+        lb.pack(side="left", fill="both", expand=True)
+        lb.bind("<Double-Button-1>", lambda e: self.join_selected())
+        refs["rooms"] = lb
+        self.lobby_rooms = []
+
+    def read_nickname(self):
+        """닉네임 칸의 값을 저장하고 돌려줌 (비어 있으면 None)"""
+        e = self.lobby_refs.get("nick")
+        nick = e.get().strip()[:20] if e is not None else self.net.nickname
+        if not nick:
+            self.set_net_status("닉네임을 입력해 주세요.")
+            return None
+        if nick != self.net.nickname:
+            self.net.nickname = nick
+            self.nickname = nick
+            self.save_settings()
+        return nick
+
+    def save_nickname(self):
+        if self.read_nickname():
+            self.set_net_status(f"닉네임: {self.net.nickname}")
+
+    def refresh_rooms(self):
+        lb = self.lobby_refs.get("rooms")
+        if lb is None:
+            return
+        lb.delete(0, "end")
+        lb.insert("end", "  검색 중...")
+        self.lobby_rooms = []
+        self.net.search_rooms()
+
+    def fill_rooms(self, rooms):
+        lb = self.lobby_refs.get("rooms")
+        if lb is None or self.screen != "lobby":
+            return
+        lb.delete(0, "end")
+        self.lobby_rooms = list(rooms)
+        if not rooms:
+            lb.insert("end", "  방을 찾지 못했어요. (새로고침 / 아래에 방장 IP 직접 입력)")
+        for r in rooms:
+            state = " [진행 중]" if r.get("playing") else ""
+            lb.insert("end", f"  {r.get('room', '?')}   ({r.get('count', 1)}/{r.get('max', MAX_PLAYERS)}명)   {r.get('ip', '')}   v{r.get('ver', '?')}{state}")
+
+    def make_room(self):
+        nick = self.read_nickname()
+        if not nick:
+            return
+        name = self.lobby_refs["rname"].get().strip()[:30] or f"{nick}의 방"
+        ok, msg = self.net.start_host(name)
+        if not ok:
+            self.set_net_status(msg)
+            return
+        self.open_page("waiting", self.build_waiting)
+
+    def make_online_room(self):
+        nick = self.read_nickname()
+        if not nick:
+            return
+        name = self.lobby_refs["rname"].get().strip()[:30] or f"{nick}의 방"
+        ok, msg = self.net.start_online_host(name)
+        if not ok:
+            self.set_net_status(msg)
+            return
+        self.open_page("waiting", self.build_waiting)
+
+    def join_online(self):
+        code = self.lobby_refs["code"].get().strip()
+        if not code:
+            self.set_net_status("방장이 알려준 방 코드를 입력해 주세요.")
+            return
+        if not self.read_nickname():
+            return
+        self.room_rules_set = False
+        self.set_net_status(f"방 {code.upper()} 접속 중...")
+        self.net.connect_online(code)
+
+    def join_selected(self):
+        lb = self.lobby_refs.get("rooms")
+        sel = lb.curselection() if lb is not None else ()
+        if not sel or sel[0] >= len(self.lobby_rooms):
+            self.set_net_status("목록에서 방을 선택해 주세요.")
+            return
+        self.connect_to(self.lobby_rooms[sel[0]].get("ip", ""))
+
+    def join_by_ip(self):
+        ip = self.lobby_refs["ip"].get().strip()
+        if not ip:
+            self.set_net_status("방장의 IP 주소를 입력해 주세요. (같은 PC 테스트: 127.0.0.1)")
+            return
+        self.connect_to(ip)
+
+    def connect_to(self, ip):
+        if not self.read_nickname():
+            return
+        self.room_rules_set = False
+        self.set_net_status(f"{ip} 에 접속 중...")
+        self.net.connect(ip)
+
+    def build_waiting(self, page):
+        th = self.th
+        host = self.net.is_host
+        title = f"대기실 - {self.net.room_name}" if host else "대기실"
+        body = self.page_header(page, title, back=self.leave_waiting, back_text="← 나가기")
+        refs = {}
+        self.lobby_refs = refs
+        info = (f"방 코드:  {self.net.code}   (친구에게 알려주세요 · 와이파이 달라도 접속 가능)" if self.net.online else
+                f"방장 IP: {self.net.local_ip()}   (다른 PC에서 '새로고침'하면 이 방이 보여요)") if host \
+            else "방장이 시작할 때까지 '준비 완료'를 눌러 주세요."
+        self.lbl(body, info, 9, fg=th["C_CYAN"], anchor="w").pack(fill="x")
+        refs["count"] = self.lbl(body, "", 10, True, fg=th["C_PINK"], anchor="w")
+        refs["count"].pack(fill="x", pady=(4, 2))
+        if host:
+            self.build_rules_panel(body, refs)
+            self.build_limits_panel(body, refs)
+            self.push_rules_info()
+        else:
+            refs["rules_sum"] = self.lbl(body, "", 8, fg=th["C_CYAN"], anchor="w",
+                                         wraplength=int(560 * self.scale), justify="left")
+            refs["rules_sum"].pack(fill="x")
+        bar = tk.Frame(body, bg=th["C_PANEL"])
+        bar.pack(side="bottom", fill="x", pady=(6, 0))
+        if host:
+            refs["btn"] = self.make_button(bar, "▶ 게임 시작", self.host_start, width=14,
+                                           font=self.F(11, True), pady=5)
+        else:
+            refs["btn"] = self.make_button(bar, "준비 완료", self.toggle_ready, width=14,
+                                           font=self.F(11, True), pady=5)
+        refs["btn"].pack(side="left", padx=3)
+        refs["status"] = self.lbl(body, "", 9, fg=th["C_PINK"], anchor="w")
+        refs["status"].pack(side="bottom", fill="x")
+        frame = tk.Frame(body, bg=th["C_PANEL"])
+        frame.pack(fill="both", expand=True)
+        sb = tk.Scrollbar(frame, orient="vertical")
+        lb = tk.Listbox(frame, bg=th["C_BG"], fg=th["C_TEXT"],
+                        selectbackground=mix(th["C_BG"], th["C_CYAN"], 0.25),
+                        selectforeground=th["C_TEXT"], highlightthickness=1,
+                        highlightbackground=th["C_CYAN"], activestyle="none",
+                        font=self.F(11), yscrollcommand=sb.set, exportselection=False)
+        sb.config(command=lb.yview)
+        sb.pack(side="right", fill="y")
+        lb.pack(side="left", fill="both", expand=True)
+        refs["players"] = lb
+        if host:
+            lb.bind("<<ListboxSelect>>", self.on_player_select)
+        self.refresh_waiting()
+        self.start_net_poll()
+
+    def refresh_waiting(self):
+        refs = self.lobby_refs
+        lb = refs.get("players")
+        if lb is None or self.screen != "waiting":
+            return
+        lb.delete(0, "end")
+        plist = self.players or self.net.players
+        limits = self.limits if self.net.is_host else self.room_limits
+        refs["plist_ids"] = [p.get("id") for p in plist]
+        for p in plist:
+            me = "  (나)" if p.get("id") == self.net.nickname else ""
+            lim = limits.get(p.get("id"), {})
+            tags = ("   🚫 " + ", ".join(lb_ for k, lb_ in LIMIT_KEYS if lim.get(k))) if lim else ""
+            if p.get("is_host"):
+                lb.insert("end", f"  👑 {p['id']}  - 방장{me}{tags}")
+            else:
+                lb.insert("end", f"  {'✅' if p.get('ready') else '⏳'} {p['id']}  - "
+                                 f"{'준비 완료' if p.get('ready') else '대기 중'}{me}{tags}")
+        sel = refs.get("sel_nick")
+        if sel in refs["plist_ids"]:
+            lb.selection_set(refs["plist_ids"].index(sel))
+        elif refs.get("limit_vars") is not None:
+            refs["sel_nick"] = None
+        self.sync_limit_vars()
+        if refs.get("rules_sum") is not None:
+            if self.room_rules_set:
+                mine = self.room_limits.get(self.net.nickname, {})
+                txt = "⚔ 방장 규칙: " + rules_text(self.room_rules)
+                if mine:
+                    txt += "\n🚫 내 제약: " + ", ".join(lb_ for k, lb_ in LIMIT_KEYS if mine.get(k))
+            else:
+                txt = "⚔ 공격 규칙은 방장이 정해요 (설정하면 여기에 바로 표시돼요)"
+            refs["rules_sum"].config(text=txt)
+        refs["count"].config(text=f"참가자 {len(plist)} / {MAX_PLAYERS}명")
+        if not self.net.is_host:
+            mine = next((p for p in plist if p.get("id") == self.net.nickname), None)
+            ready = bool(mine and mine.get("ready"))
+            self.net.is_ready = ready
+            refs["btn"].config(text="준비 취소" if ready else "준비 완료")
+
+    def toggle_ready(self):
+        self.net.toggle_ready()
+        self.refresh_waiting()
+
+    RULE_FIELDS = [("싱글", "a1"), ("더블", "a2"), ("트리플", "a3"), ("테트리스", "a4"),
+                   ("T-스핀 ×줄", "tspin_mult"), ("B2B +", "b2b"), ("콤보 %", "combo_pct"),
+                   ("퍼펙트 +", "pc"), ("방해줄 상한", "max_garbage")]
+
+    def build_rules_panel(self, parent, refs):
+        """방장 전용 공격 규칙 설정 (프리셋 + 직접 입력)"""
+        th = self.th
+        box = tk.Frame(parent, bg=th["C_PANEL"], highlightthickness=1,
+                       highlightbackground=th["C_GRID"])
+        box.pack(fill="x", pady=4)
+        self.lbl(box, "⚔ 공격 규칙 (방장 설정 · 모두에게 똑같이 적용)", 9, True,
+                 fg=th["C_PINK"], anchor="w").pack(fill="x", padx=6, pady=(4, 2))
+        pr = tk.Frame(box, bg=th["C_PANEL"])
+        pr.pack(fill="x", padx=6)
+        for name in RULE_PRESETS:
+            self.make_button(pr, name, lambda n=name: self.apply_rule_preset(n), width=10,
+                             font=self.F(9, True)).pack(side="left", padx=2, pady=2)
+        self.make_button(pr, "⭐ 내 프리셋", self.apply_custom_preset, width=10,
+                         font=self.F(9, True)).pack(side="left", padx=2, pady=2)
+        grid = tk.Frame(box, bg=th["C_PANEL"])
+        grid.pack(fill="x", padx=6, pady=2)
+        ents = {}
+        for i, (label, key) in enumerate(self.RULE_FIELDS):
+            r, c = divmod(i, 3)
+            cell = tk.Frame(grid, bg=th["C_PANEL"])
+            cell.grid(row=r, column=c, sticky="w", padx=4, pady=1)
+            self.lbl(cell, label, 9).pack(side="left")
+            e = self.make_entry(cell, "", 4)
+            e.pack(side="left", padx=3)
+            ents[key] = e
+        refs["rule_entries"] = ents
+        brow = tk.Frame(box, bg=th["C_PANEL"])
+        brow.pack(fill="x", padx=6, pady=(2, 4))
+        self.make_button(brow, "적용", self.apply_rules_entries, width=8,
+                         font=self.F(9, True)).pack(side="right", padx=2)
+        self.make_button(brow, "💾 내 프리셋으로 저장", self.save_custom_preset, width=18,
+                         font=self.F(9, True)).pack(side="right", padx=2)
+        self.fill_rule_entries()
+
+    def fill_rule_entries(self):
+        ents = self.lobby_refs.get("rule_entries")
+        if not ents:
+            return
+        vals = {"a1": self.rules["attack"][0], "a2": self.rules["attack"][1],
+                "a3": self.rules["attack"][2], "a4": self.rules["attack"][3]}
+        for k in ("tspin_mult", "b2b", "combo_pct", "pc", "max_garbage"):
+            vals[k] = self.rules[k]
+        for k, e in ents.items():
+            e.delete(0, "end")
+            e.insert(0, str(vals[k]))
+
+    def apply_rule_preset(self, name):
+        self.rules = sanitize_rules(RULE_PRESETS[name])
+        self.save_settings()
+        self.push_rules_info()
+        self.fill_rule_entries()
+        self.set_net_status(f"공격 규칙: {name}")
+
+    def push_rules_info(self):
+        if self.net.is_host and self.net.connected:
+            self.net.set_rules_info(self.rules, self.limits)
+
+    def toggle_limit(self, key):
+        refs = self.lobby_refs
+        nick = refs.get("sel_nick")
+        var = refs["limit_vars"][key]
+        if not nick:
+            var.set(False)
+            self.set_net_status("아래 목록에서 제약을 걸 플레이어를 먼저 선택해 주세요.")
+            return
+        d = self.limits.setdefault(nick, {})
+        if var.get():
+            d[key] = True
+        else:
+            d.pop(key, None)
+        if not d:
+            self.limits.pop(nick, None)
+        self.push_rules_info()
+        self.refresh_waiting()
+
+    def sync_limit_vars(self):
+        refs = self.lobby_refs
+        vars_ = refs.get("limit_vars")
+        if not vars_:
+            return
+        cur = self.limits.get(refs.get("sel_nick"), {})
+        for k, v in vars_.items():
+            v.set(bool(cur.get(k)))
+
+    def on_player_select(self, event=None):
+        refs = self.lobby_refs
+        lb, ids = refs.get("players"), refs.get("plist_ids", [])
+        sel = lb.curselection() if lb is not None else ()
+        if sel and sel[0] < len(ids):
+            refs["sel_nick"] = ids[sel[0]]
+            self.sync_limit_vars()
+
+    def build_limits_panel(self, parent, refs):
+        """방장 전용: 특정 플레이어에게만 거는 제약 (T-스핀 금지 등)"""
+        th = self.th
+        box = tk.Frame(parent, bg=th["C_PANEL"], highlightthickness=1,
+                       highlightbackground=th["C_GRID"])
+        box.pack(fill="x", pady=2)
+        self.lbl(box, "🚫 개별 제약 — 아래 목록에서 플레이어를 선택하고 체크", 9, True,
+                 fg=th["C_PINK"], anchor="w").pack(fill="x", padx=6, pady=(4, 0))
+        row = tk.Frame(box, bg=th["C_PANEL"])
+        row.pack(fill="x", padx=6, pady=(0, 4))
+        refs["limit_vars"] = {}
+        for key, label in LIMIT_KEYS:
+            v = tk.BooleanVar(value=False)
+            tk.Checkbutton(row, text=label, variable=v, command=lambda k=key: self.toggle_limit(k),
+                           bg=th["C_PANEL"], fg=th["C_TEXT"], selectcolor=th["C_BTN"],
+                           activebackground=th["C_PANEL"], activeforeground=th["C_CYAN"],
+                           font=self.F(9), takefocus=0, cursor="hand2").pack(side="left", padx=4)
+            refs["limit_vars"][key] = v
+
+    def apply_custom_preset(self):
+        if not self.custom_rules:
+            self.set_net_status("저장된 내 프리셋이 없어요. 값을 입력하고 '내 프리셋으로 저장'을 눌러 주세요.")
+            return
+        self.rules = sanitize_rules(self.custom_rules)
+        self.save_settings()
+        self.push_rules_info()
+        self.fill_rule_entries()
+        self.set_net_status("공격 규칙: 내 프리셋")
+
+    def save_custom_preset(self):
+        if not self.apply_rules_entries():
+            return
+        self.custom_rules = sanitize_rules(self.rules)
+        self.save_settings()
+        self.set_net_status("현재 값을 내 프리셋으로 저장했어요.")
+
+    def apply_rules_entries(self):
+        """입력칸 값을 읽어 공격 규칙으로 적용. 숫자가 아니면 False"""
+        ents = self.lobby_refs.get("rule_entries")
+        if not ents:
+            return True
+        try:
+            v = {k: int(e.get().strip()) for k, e in ents.items()}
+        except ValueError:
+            self.set_net_status("공격 규칙에는 숫자만 입력해 주세요.")
+            return False
+        self.rules = sanitize_rules({
+            "attack": [v["a1"], v["a2"], v["a3"], v["a4"]], "tspin_mult": v["tspin_mult"],
+            "b2b": v["b2b"], "combo_pct": v["combo_pct"], "pc": v["pc"],
+            "max_garbage": v["max_garbage"]})
+        self.save_settings()
+        self.push_rules_info()
+        self.fill_rule_entries()                 # 범위를 벗어난 값은 보정돼서 표시됨
+        self.set_net_status("공격 규칙을 적용했어요.")
+        return True
+
+    def host_start(self):
+        if not self.apply_rules_entries():
+            return
+        ids = {p.get("id") for p in (self.players or self.net.players)}
+        limits = {n: d for n, d in self.limits.items() if n in ids}
+        ok, msg = self.net.start_game(self.rules, limits)
+        if not ok:
+            self.set_net_status(msg)
+            messagebox.showwarning("시작할 수 없어요", msg)
+
+    def leave_waiting(self):
+        self.room_rules_set = False
+        self.net.leave()
+        self.open_lobby()
+
+    # ---------------- 대전 진행 ----------------
+    def begin_multiplayer(self, seed, ids, rules=None, limits=None):
+        """모두가 같은 시드 + 같은 공격 규칙으로 동시에 시작 (공정함)"""
+        self.match_rules = sanitize_rules(rules)
+        self.match_limits = sanitize_limits(limits).get(self.net.nickname, {})
+        self.match_ids = list(ids)
+        self.dead_ids = set()
+        self.alive_now = len(ids)
+        self.target_mode = "RANDOM"
+        self.last_attacker = None
+        self.match_result = None
+        self.net_in_match = True
+        self.spec_target = None
+        self.spec_data = None
+        self.last_snap = None
+        self.mode = "multi"
+        self.goto_game()
+        self.restart(seed=seed)
+        self.update_mode_widgets()
+        self.status.config(text="대전 시작! Tab = 공격 대상, V = 상대 화면 바꾸기")
+        self.start_game()
+        self.spec_ensure()
+        if self.board_job is not None:
+            self.root.after_cancel(self.board_job)
+        self.board_job = self.root.after(200, self.board_loop)
+
+    def alive_others(self):
+        me = self.net.nickname
+        return [p for p in self.match_ids if p != me and p not in self.dead_ids]
+
+    def resolve_target(self):
+        others = self.alive_others()
+        if self.target_mode == "COUNTER":
+            return self.last_attacker if self.last_attacker in others else "RANDOM"
+        return self.target_mode if self.target_mode in others else "RANDOM"
+
+    def cycle_target(self):
+        if self.mode != "multi":
+            return
+        options = ["RANDOM", "COUNTER"] + self.alive_others()
+        cur = self.target_mode if self.target_mode in options else "RANDOM"
+        self.target_mode = options[(options.index(cur) + 1) % len(options)]
+        self.update_target_button()
+        self.status.config(text=f"🎯 공격 대상: {self.target_mode}")
+
+    def update_target_button(self):
+        names = {"RANDOM": "무작위", "COUNTER": "반격 (나를 공격한 사람)"}
+        self.btn_target.config(text=f"🎯 {names.get(self.target_mode, self.target_mode)}  [Tab]")
+
+    def after_lock_multi(self, o):
+        """공격 전송 / 방해줄 알림 (점수·공격력 계산은 GameCore 가 함)"""
+        if o["canceled"]:
+            o["msgs"].append(f"🛡️ {o['canceled']}줄 상쇄!")
+        if o["garbage"]:
+            o["msgs"].append(f"⚠️ 방해줄 {o['garbage']}줄 올라옴")
+            self.play("garbage")
+        if o["attack"] > 0 and self.net_in_match:
+            target = self.resolve_target()
+            self.net.send_attack(target, o["attack"])
+            o["msgs"].append(f"💥 {o['attack']}줄 공격 → {target if target != 'RANDOM' else '무작위'}")
+            self.play("attack")
+
+    # ---------------- 상대 화면 보기 ----------------
+    def spec_cell(self):
+        return max(10, int(self.cell * 0.5))
+
+    @staticmethod
+    def parse_board(ev):
+        """받은 보드 스냅샷 검증 (이상한 값이면 None)"""
+        b = ev.get("b")
+        if not (isinstance(b, str) and len(b) == WIDTH * HEIGHT
+                and all(ch in "012345678" for ch in b)):
+            return None
+        d = {"b": b}
+        for k in ("pi", "r", "x", "y", "sc", "ln", "inc"):
+            v = ev.get(k, 0)
+            d[k] = v if isinstance(v, int) and not isinstance(v, bool) else 0
+        return d
+
+    def spec_ensure(self):
+        """보고 있는 상대가 없거나 탈락했으면 살아 있는 다른 사람으로 자동 변경"""
+        if self.mode != "multi":
+            return
+        others = self.alive_others()
+        if others and self.spec_target not in others:
+            self.set_spec(others[0])
+        else:
+            self.update_spec_button()
+
+    def set_spec(self, nick):
+        self.spec_target = nick
+        self.spec_data = None
+        self.net.set_watch(nick)
+        self.update_spec_button()
+        self.draw_spec()
+
+    def cycle_spec(self, step=1):
+        if self.mode != "multi":
+            return
+        others = self.alive_others()
+        if not others:
+            return
+        i = others.index(self.spec_target) if self.spec_target in others else -step
+        self.set_spec(others[(i + step) % len(others)])
+
+    def update_spec_button(self):
+        self.btn_spec.config(text="👁 상대 바꾸기 [V]")
+
+    def draw_spec(self):
+        if self.mode != "multi" or self.screen != "game":
+            return
+        th, cv, c = self.th, self.spec_cv, self.spec_cell()
+        cv.delete("all")
+        self.spec_title.config(text=f"👁 {self.spec_target or '상대 화면'}")
+        for i in range(1, WIDTH):
+            cv.create_line(i * c, 0, i * c, HEIGHT * c, fill=th["C_GRID"])
+        for j in range(1, HEIGHT):
+            cv.create_line(0, j * c, WIDTH * c, j * c, fill=th["C_GRID"])
+        d = self.spec_data
+        if not d:
+            cv.create_text(WIDTH * c / 2, HEIGHT * c / 2, text="대기 중...",
+                           fill=th["C_CYAN"], font=(FONT, 10, "bold"))
+            self.spec_info.config(text="")
+            return
+        for i, ch in enumerate(d["b"]):
+            v = int(ch)
+            if v:
+                y, x = divmod(i, WIDTH)
+                draw_cell(cv, x * c + 1, y * c + 1, (x + 1) * c - 1, (y + 1) * c - 1,
+                          cell_color(th, v), th)
+        pi = d["pi"]
+        if 0 <= pi < 7:
+            shape = [row[:] for row in SHAPES[pi]]
+            for _ in range(d["r"] % 4):
+                shape = [list(r) for r in zip(*shape[::-1])]
+            for r, row in enumerate(shape):
+                for col, v in enumerate(row):
+                    y = d["y"] + r
+                    if v and y >= 0:
+                        x = d["x"] + col
+                        draw_cell(cv, x * c + 1, y * c + 1, (x + 1) * c - 1, (y + 1) * c - 1,
+                                  th["COLORS"][pi], th)
+        n = max(0, min(d["inc"], HEIGHT))
+        if n:
+            cv.create_rectangle(WIDTH * c - 5, (HEIGHT - n) * c, WIDTH * c - 1, HEIGHT * c,
+                                fill="#FF3B3B", outline="")
+        self.spec_info.config(text=f"SCORE {d['sc']:,}  |  LINES {d['ln']}")
+
+    def board_snapshot(self):
+        c = self.core
+        b = "".join(str(v) for row in c.board for v in row)
+        return (b, c.piece_index if c.active else -1, c.rot, c.x, c.y,
+                c.score, c.lines, c.incoming)
+
+    def send_board_now(self):
+        if self.core is not None and self.net.connected:
+            self.last_snap = self.board_snapshot()
+            self.net.send_board(self.last_snap)
+
+    def board_loop(self):
+        """내 화면을 0.2초마다 (바뀐 경우에만) 방장에게 전송 → 방장이 나를 보는 사람에게 전달"""
+        self.board_job = None
+        if self.mode != "multi" or not self.net.connected or self.core is None:
+            return
+        snap = self.board_snapshot()
+        if snap != self.last_snap:
+            self.last_snap = snap
+            self.net.send_board(snap)
+        if self.net_in_match:
+            self.board_job = self.root.after(200, self.board_loop)
+
+    def finish_multi_win(self, ranking):
+        """마지막 생존자: 승리 처리"""
+        self.game_over = True
+        self.core.active = False
+        self.cancel_timers()
+        self.stop_repeat()
+        self.cancel_hud()
+        self.animating = False
+        self.clearing = []
+        self.clock.stop()
+        self.clock_locked = True
+        summary = self.finalize_game("win")
+        if summary:
+            summary["ranking"] = ranking
+            summary["rank"] = 1
+        self.status.config(text="🏆 승리! 마지막 생존자예요!")
+        self.play("record")
+        self.fx.record(self.cell, self.th)
+        self.kick_fx()
+        self.audio.set_track(None)
+        self.update_time_label()
+        self.draw()
+        self.schedule_results(3000)
+
+    def handle_match_result(self, ev):
+        self.net_in_match = False
+        self.match_result = ev
+        ranking = ev.get("ranking", [])
+        me = self.net.nickname
+        if ev.get("winner") == me and not self.game_over:
+            self.finish_multi_win(ranking)
+            return
+        if self.last_summary is not None:
+            self.last_summary["ranking"] = ranking
+            self.last_summary["rank"] = ranking.index(me) + 1 if me in ranking else None
+        self.status.config(text=f"대전 종료! 우승: {ev.get('winner')}")
+        if self.screen == "game":
+            self.draw()
+            self.schedule_results(1200)
+
+    def leave_match(self):
+        """대전/방 나가기. 아직 살아 있으면 탈락 처리 후 연결 종료"""
+        if self.mode == "multi" and self.core is not None and self.net_in_match \
+                and not self.game_over:
+            self.end_game()
+        self.net_in_match = False
+        if self.board_job is not None:
+            self.root.after_cancel(self.board_job)
+            self.board_job = None
+        self.net.leave()
+
+
+# ==========================================================
+# 14. 리플레이 재생 화면 (실제 게임과 완전히 분리된 GameCore 로 재생)
+# ==========================================================
+class ReplayView:
+    SPEEDS = (0.5, 1.0, 2.0, 4.0)
+
+    def __init__(self, app, page, name, data):
+        self.app = app
+        self.name = name
+        self.data = data
+        self.player = ReplayPlayer(data)
+        self.speed = 1.0
+        self.playing = True
+        self.finished = False
+        self.pos = 0.0
+        self.alive = True
+        self.job = None
+        self.last = time.perf_counter()
+        self._texts = {}
+        self.fx = EffectsManager()
+        self.fx.particles_on = app.fx_particles
+        self.fx.combo_on = app.fx_combo
+        self.fx.perfect_on = app.fx_perfect
+
+        th = app.th
+        self.th = th
+        body = app.page_header(page, "리플레이", back=lambda: app.open_page(
+            "replays", app.build_replays), back_text="← 목록")
+
+        # ---- 아래: 진행 바 + 조작 버튼 (먼저 pack 해야 위쪽 영역이 남은 공간을 채움)
+        bottom = tk.Frame(body, bg=th["C_PANEL"])
+        bottom.pack(side="bottom", fill="x", pady=(6, 0))
+        self.prog = tk.Canvas(bottom, height=int(22 * app.scale), bg=th["C_BG"],
+                              highlightthickness=1, highlightbackground=th["C_CYAN"],
+                              cursor="hand2")
+        self.prog.pack(fill="x", pady=(0, 6))
+        self.prog.bind("<Button-1>", self.on_prog)
+        self.prog.bind("<B1-Motion>", self.on_prog)
+
+        btns = tk.Frame(bottom, bg=th["C_PANEL"])
+        btns.pack(fill="x")
+        f = app.F(9, True)
+        self.btn_play = app.make_button(btns, "⏸ 일시정지", self.toggle_play, width=11, font=f)
+        self.btn_play.pack(side="left", padx=2)
+        app.make_button(btns, "⟲ 처음부터", self.restart, width=10, font=f).pack(side="left", padx=2)
+        self.speed_btns = {}
+        for sp in self.SPEEDS:
+            b = app.make_button(btns, f"{sp:g}x", lambda v=sp: self.set_speed(v), width=4, font=f)
+            b.pack(side="left", padx=1)
+            self.speed_btns[sp] = b
+        app.make_button(btns, "☰ 메뉴", app.show_menu, width=7, font=f).pack(side="right", padx=2)
+
+        # ---- 위: 보드 + 정보
+        main = tk.Frame(body, bg=th["C_PANEL"])
+        main.pack(fill="both", expand=True)
+        self.cell = max(16, int(24 * app.scale))
+        c = self.cell
+        self.cv = tk.Canvas(main, width=WIDTH * c, height=HEIGHT * c, bg=th["C_BG"],
+                            highlightthickness=2, highlightbackground=th["C_CYAN"])
+        self.cv.pack(side="left")
+        side = tk.Frame(main, bg=th["C_PANEL"])
+        side.pack(side="left", fill="y", padx=12)
+        self.title_lbl = app.lbl(side, Tetris.replay_title(data), 9, wraplength=int(190 * app.scale),
+                                 justify="left")
+        self.title_lbl.pack(anchor="w", pady=(0, 6))
+        self.score_lbl = app.lbl(side, "SCORE 0", 13, True, anchor="w")
+        self.score_lbl.pack(anchor="w")
+        self.lines_lbl = app.lbl(side, "LINES 0", 10, True, fg=th["C_PINK"], anchor="w")
+        self.lines_lbl.pack(anchor="w")
+        self.time_lbl = app.lbl(side, "", 10, True, fg=th["C_CYAN"], anchor="w")
+        self.time_lbl.pack(anchor="w", pady=(0, 8))
+
+        self.mbs = max(12, int(c * 0.6))
+        mini = tk.Frame(side, bg=th["C_PANEL"])
+        mini.pack(anchor="w")
+        nf = tk.Frame(mini, bg=th["C_PANEL"])
+        nf.pack(side="left", padx=3, anchor="n")
+        app.lbl(nf, "NEXT", 9, True, fg=th["C_CYAN"]).pack()
+        self.next_cv = tk.Canvas(nf, width=5 * self.mbs, height=9 * self.mbs, bg=th["C_BG"],
+                                 highlightthickness=1, highlightbackground=th["C_CYAN"])
+        self.next_cv.pack()
+        hf = tk.Frame(mini, bg=th["C_PANEL"])
+        hf.pack(side="left", padx=3, anchor="n")
+        app.lbl(hf, "HOLD", 9, True, fg=th["C_PINK"]).pack()
+        self.hold_cv = tk.Canvas(hf, width=5 * self.mbs, height=4 * self.mbs, bg=th["C_BG"],
+                                 highlightthickness=1, highlightbackground=th["C_PINK"])
+        self.hold_cv.pack()
+        self.msg_lbl = app.lbl(side, "스페이스: 재생/일시정지 · R: 처음부터\n←/→: 5초 이동 · 1~4: 속도", 8,
+                               fg=mix(th["C_TEXT"], th["C_PANEL"], 0.4), justify="left")
+        self.msg_lbl.pack(anchor="w", pady=(10, 0))
+
+        self.paint_speed()
+        self.draw()
+        self.schedule()
+
+    # ---------------- 조작 ----------------
+    def close(self):
+        self.alive = False
+        if self.job is not None:
+            try:
+                self.app.root.after_cancel(self.job)
+            except Exception:
+                pass
+            self.job = None
+
+    def on_key(self, key):
+        if key == "space":
+            self.toggle_play()
+        elif key == "r":
+            self.restart()
+        elif key in ("left", "right"):
+            self.seek_ms(self.pos + (5000 if key == "right" else -5000))
+        elif key in ("1", "2", "3", "4"):
+            self.set_speed(self.SPEEDS[int(key) - 1])
+
+    def toggle_play(self):
+        if self.finished:
+            self.restart()
+            return
+        self.playing = not self.playing
+        self.last = time.perf_counter()
+        self.btn_play.config(text="⏸ 일시정지" if self.playing else "▶ 재생")
+
+    def restart(self):
+        self.player.reset()
+        self.pos = 0.0
+        self.fx.clear()
+        self.finished = False
+        self.playing = True
+        self.last = time.perf_counter()
+        self.btn_play.config(text="⏸ 일시정지")
+
+    def set_speed(self, v):
+        self.speed = v
+        self.paint_speed()
+
+    def paint_speed(self):
+        th = self.th
+        for sp, b in self.speed_btns.items():
+            on = sp == self.speed
+            b.config(bg=th["C_CYAN"] if on else th["C_BTN"], fg=th["C_BG"] if on else th["C_CYAN"])
+
+    def seek_ms(self, ms):
+        p = self.player
+        self.pos = max(0.0, min(float(p.duration), float(ms)))
+        p.seek(int(self.pos))
+        self.fx.clear()
+        self.finished = False
+        if self.playing is False and p.ended and self.pos >= p.duration:
+            self.finished = True
+
+    def on_prog(self, e):
+        w = max(1, self.prog.winfo_width())
+        self.seek_ms(e.x / w * self.player.duration)
+        self.draw()
+
+    # ---------------- 재생 루프 ----------------
+    def schedule(self):
+        if self.alive:
+            self.job = self.app.root.after(33, self.step)
+
+    def step(self):
+        self.job = None
+        if not self.alive:
+            return
+        now = time.perf_counter()
+        dt = now - self.last
+        self.last = now
+        p = self.player
+        if self.playing:
+            self.pos = min(self.pos + dt * 1000 * self.speed, float(p.duration))
+            for o in p.advance_to(int(self.pos)):
+                self.on_outcome(o)
+            if self.pos >= p.duration and p.ended:
+                self.playing = False
+                self.finished = True
+                self.btn_play.config(text="▶ 다시 재생")
+        self.fx.tick(dt)
+        self.draw()
+        self.schedule()
+
+    def on_outcome(self, o):
+        if not o:
+            return
+        self.fx.on_outcome(o, self.cell, self.th)
+        name, combo = Tetris.outcome_sound(o)
+        self.app.play(name, combo)
+
+    def set_text(self, widget, key, text):
+        if self._texts.get(key) != text:
+            self._texts[key] = text
+            widget.config(text=text)
+
+    def draw(self):
+        th = self.th
+        p = self.player
+        core = p.core
+        c = self.cell
+        cv = self.cv
+        cv.delete("all")
+        draw_board(cv, core, c, th, None, p.anim())
+        if self.finished or core.game_over or core.finished:
+            if self.finished:
+                msg = "REPLAY END"
+                if core.finished:
+                    msg = "SPRINT CLEAR!"
+                elif core.game_over:
+                    msg = "GAME OVER"
+                cv.create_text(WIDTH * c // 2, HEIGHT * c // 2, text=msg, fill=th["C_CYAN"],
+                               font=("Arial", int(c * 0.7), "bold"))
+        if self.fx.active():
+            self.fx.draw(cv, c, th)
+
+        self.next_cv.delete("all")
+        slot = 3 * self.mbs
+        for i, index in enumerate(core.queue[:NEXT_COUNT]):
+            draw_mini_piece(self.next_cv, index, 5 * self.mbs, slot, i * slot, self.mbs, th)
+        self.hold_cv.delete("all")
+        if core.hold_index is not None:
+            draw_mini_piece(self.hold_cv, core.hold_index, 5 * self.mbs, 4 * self.mbs, 0,
+                            self.mbs, th, dim=core.hold_used)
+
+        self.set_text(self.score_lbl, "s", f"SCORE {core.score:,}")
+        target = core.sprint_target
+        self.set_text(self.lines_lbl, "l", f"LINES {core.lines}" +
+                      (f" / {target}" if target else ""))
+        self.set_text(self.time_lbl, "t", f"{fmt_time(int(self.pos))} / {fmt_time(p.duration)}")
+
+        # 진행 바
+        pc = self.prog
+        pc.delete("all")
+        w = max(1, pc.winfo_width())
+        h = max(1, pc.winfo_height())
+        frac = (self.pos / p.duration) if p.duration else 0.0
+        pc.create_rectangle(0, 0, w * frac, h, fill=th["C_CYAN"], outline="")
+        pc.create_rectangle(w * frac - 3, 0, w * frac + 3, h, fill=th["C_PINK"], outline="")
+
+
+
+# ==========================================================
+# 14-2. 감도 찾기 (목표 칸으로 블록을 움직이는 테스트 → DAS/ARR 추천)
+# ==========================================================
+class CalibView:
+    TARGETS = 12
+
+    def __init__(self, app, page):
+        self.app = app
+        self.th = app.th
+        self.alive = True
+        self.job = None
+        self.rep_job = None
+        self.phase = "idle"                  # idle / run / done
+        self.cur = {"das": app.sens["das"], "arr": app.sens["arr"]}
+        self.rec = None
+        self._texts = {}
+        th = app.th
+        body = app.page_header(page, "감도 찾기", back=lambda: app.open_page(
+            "settings", app.build_settings), back_text="← 설정")
+
+        bottom = tk.Frame(body, bg=th["C_PANEL"])
+        bottom.pack(side="bottom", fill="x", pady=(6, 0))
+        f = app.F(9, True)
+        self.btn_start = app.make_button(bottom, "▶ 테스트 시작", self.start, width=13, font=f)
+        self.btn_start.pack(side="left", padx=2)
+        self.btn_rec = app.make_button(bottom, "추천값으로 재테스트", self.retest_rec, width=17, font=f)
+        self.btn_rec.pack(side="left", padx=2)
+        self.btn_save = app.make_button(bottom, "💾 이 값 저장", self.save, width=11, font=f)
+        self.btn_save.pack(side="left", padx=2)
+
+        app.lbl(body, "목표 칸(분홍 테두리)에 블록을 정확히 멈춰 보세요. 좌우 이동키(또는 방향키)를 "
+                "길게 누르거나 톡톡 눌러 이동해요.\n목표에 맞춰 멈추고 키를 떼면 다음 목표가 나와요. "
+                f"총 {self.TARGETS}번.", 9, wraplength=int(560 * app.scale), justify="left",
+                anchor="w").pack(fill="x")
+        self.cell = max(24, int(34 * app.scale))
+        c = self.cell
+        self.cv = tk.Canvas(body, width=WIDTH * c, height=3 * c, bg=th["C_BG"],
+                            highlightthickness=2, highlightbackground=th["C_CYAN"])
+        self.cv.pack(pady=10)
+        self.info = app.lbl(body, "", 11, True, fg=th["C_CYAN"], anchor="w")
+        self.info.pack(fill="x")
+        self.result = app.lbl(body, "", 10, wraplength=int(560 * app.scale), justify="left", anchor="w")
+        self.result.pack(fill="x", pady=4)
+        self.reset_run()
+        self.paint_buttons()
+        self.draw()
+        self.schedule()
+
+    # ---------------- 상태 ----------------
+    def close(self):
+        self.alive = False
+        self.stop_rep()
+        if self.job is not None:
+            try:
+                self.app.root.after_cancel(self.job)
+            except Exception:
+                pass
+            self.job = None
+
+    def reset_run(self):
+        self.x = WIDTH // 2
+        self.target = None
+        self.n_done = 0
+        self.times = []
+        self.depths = []
+        self.dir0 = 1
+        self.depth = 0
+        self.t0 = 0.0
+
+    def paint_buttons(self):
+        self.btn_rec.config(state="normal" if self.rec else "disabled")
+        self.btn_save.config(state="normal" if self.phase != "run" else "disabled")
+        self.btn_start.config(text="▶ 다시 테스트" if self.phase == "done" else "▶ 테스트 시작")
+
+    def move_keys(self):
+        k = self.app.keys
+        return {k["왼쪽 이동"]: -1, k["오른쪽 이동"]: 1, "left": -1, "right": 1}
+
+    # ---------------- 테스트 진행 ----------------
+    def start(self):
+        self.stop_rep()
+        self.reset_run()
+        self.rec = None
+        self.phase = "run"
+        self.result.config(text="")
+        self.next_target()
+        self.paint_buttons()
+
+    def retest_rec(self):
+        if self.rec:
+            self.cur = dict(self.rec)
+            self.start()
+
+    def save(self):
+        self.app.set_sens("das", self.cur["das"])
+        self.app.set_sens("arr", self.cur["arr"])
+        self.result.config(text=f"저장했어요!  DAS {self.cur['das']}ms / ARR {self.cur['arr']}ms\n"
+                                "(설정 화면의 슬라이더에서 더 세밀하게 바꿀 수 있어요)")
+
+    def next_target(self):
+        while True:
+            t = random.randrange(WIDTH)
+            if abs(t - self.x) >= 3:
+                break
+        self.target = t
+        self.dir0 = 1 if t > self.x else -1
+        self.depth = 0
+        self.t0 = time.perf_counter()
+
+    def move(self, d):
+        nx = self.x + d
+        if 0 <= nx < WIDTH:
+            self.x = nx
+            past = -(self.target - self.x) * self.dir0       # 목표를 지나친 칸 수
+            self.depth = max(self.depth, past)
+
+    def stop_rep(self):
+        if self.rep_job is not None:
+            try:
+                self.app.root.after_cancel(self.rep_job)
+            except Exception:
+                pass
+        self.rep_job = None
+
+    def on_key(self, key):
+        if key == "space" and self.phase != "run":
+            self.start()
+            return
+        if self.phase != "run":
+            return
+        d = self.move_keys().get(key)
+        if not d:
+            return
+        self.move(d)
+        self.stop_rep()
+        self.rep_job = self.app.root.after(self.cur["das"], lambda: self.repeat(key, d))
+
+    def repeat(self, key, d):
+        self.rep_job = None
+        if not self.alive or self.phase != "run" or key not in self.app.held:
+            return
+        self.move(d)
+        self.rep_job = self.app.root.after(self.cur["arr"], lambda: self.repeat(key, d))
+
+    def finish(self):
+        self.phase = "done"
+        self.stop_rep()
+        n = len(self.times)
+        avg_t = sum(self.times) / n
+        avg_o = sum(self.depths) / n
+        das, arr = self.cur["das"], self.cur["arr"]
+        lo_d, hi_d = SENS_RANGE["das"]
+        lo_a, hi_a = SENS_RANGE["arr"]
+        if avg_o >= 1.0:
+            verdict = "너무 민감해서 목표를 자꾸 지나쳐요 → 조금 느리게 추천"
+            rd, ra = das + 25, arr + 10
+        elif avg_o <= 0.3:
+            verdict = "정확하게 잘 멈춰요 → 조금 더 빠르게 추천"
+            rd, ra = das - 20, arr - 8
+        else:
+            verdict = "지금 감도가 잘 맞아요!"
+            rd, ra = das, arr
+        rd = max(lo_d, min(hi_d, rd))
+        ra = max(lo_a, min(hi_a, ra))
+        self.rec = {"das": rd, "arr": ra} if (rd, ra) != (das, arr) else None
+        txt = (f"테스트 값: DAS {das}ms / ARR {arr}ms\n"
+               f"평균 {avg_t / 1000:.2f}초/목표  ·  평균 지나침 {avg_o:.2f}칸\n"
+               f"→ {verdict}\n")
+        if self.rec:
+            txt += f"추천: DAS {rd}ms / ARR {ra}ms  (재테스트로 확인해 보세요)"
+        else:
+            txt += "이 값을 저장하면 돼요."
+        self.result.config(text=txt)
+        self.paint_buttons()
+        self.app.play("levelup")
+
+    # ---------------- 루프 / 그리기 ----------------
+    def schedule(self):
+        if self.alive:
+            self.job = self.app.root.after(33, self.step)
+
+    def step(self):
+        self.job = None
+        if not self.alive:
+            return
+        if self.phase == "run" and self.x == self.target:
+            held = any(k in self.app.held for k in self.move_keys())
+            if not held:                                  # 키를 떼고 목표에 있으면 성공
+                self.times.append((time.perf_counter() - self.t0) * 1000)
+                self.depths.append(self.depth)
+                self.n_done += 1
+                self.app.play("rotate")
+                if self.n_done >= self.TARGETS:
+                    self.target = None
+                    self.finish()
+                else:
+                    self.next_target()
+        self.draw()
+        self.schedule()
+
+    def set_text(self, widget, key, text):
+        if self._texts.get(key) != text:
+            self._texts[key] = text
+            widget.config(text=text)
+
+    def draw(self):
+        th, c, cv = self.th, self.cell, self.cv
+        cv.delete("all")
+        for i in range(1, WIDTH):
+            cv.create_line(i * c, 0, i * c, 3 * c, fill=th["C_GRID"])
+        if self.target is not None:
+            tx = self.target * c
+            cv.create_rectangle(tx + 2, c + 2, tx + c - 2, 2 * c - 2, outline=th["C_PINK"], width=3)
+        if self.phase != "idle":
+            draw_cell(cv, self.x * c + 1, c + 1, (self.x + 1) * c - 1, 2 * c - 1,
+                      th["COLORS"][5], th)
+        else:
+            cv.create_text(WIDTH * c // 2, 1.5 * c, text="스페이스 또는 [테스트 시작]",
+                           fill=th["C_CYAN"], font=self.app.F(11, True))
+        if self.phase == "run":
+            self.set_text(self.info, "i", f"{self.n_done} / {self.TARGETS}   "
+                          f"(DAS {self.cur['das']} · ARR {self.cur['arr']})")
+        elif self.phase == "idle":
+            self.set_text(self.info, "i", f"현재 DAS {self.cur['das']} · ARR {self.cur['arr']}")
+
+# ==========================================================
+# 15. 실행
+# ==========================================================
+def main():
+    root = tk.Tk()
+    Tetris(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
