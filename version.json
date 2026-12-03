@@ -1,13 +1,13 @@
 {
-  "version": "5.3",
+  "version": "5.5.2",
   "files": [
     {
       "name": "tetris.py",
-      "sha256": "8c98b1fd6158207c4185cd5189a72b1c5528a6648960d65723ee35a13ef7d988"
+      "sha256": "04974354001e55563d8149180dd4584b009ab55d99661ebc32524dd2ee25ca8a"
     },
     {
       "name": "tetris_net.py",
-      "sha256": "29e951e6ef8267a9f749381f959a2f8d1b71772f7669453ac3fe4fd4415909cf"
+      "sha256": "df87e72e48499597ad9e8109bb698cbf8cb6bbf1ff69ba4d0814a8e83331889c"
     }
   ]
 }
