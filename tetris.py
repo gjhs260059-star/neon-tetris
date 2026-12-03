@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NEON CYBERPUNK TETRIS v5.5.3 (Tkinter)
+NEON CYBERPUNK TETRIS v5.6.0 (Tkinter)
 ----------------------------------
 [v2 기능 그대로 유지]
   7-bag / NEXT 3개 / HOLD / 고스트 / 락 딜레이 / SRS 월킥 / 콤보 / B2B / 레벨 모드 ON·OFF
@@ -24,6 +24,7 @@ NEON CYBERPUNK TETRIS v5.5.3 (Tkinter)
            방해줄 게임오버 상태 보정, 최근 플레이 멀티 표기, 오디오 스레드 락, 리플레이 메타 캐시·렌더 최적화
  15) [v5.5 P2P] 온라인 방 MQTT 중계 없는 직접 통신, 방장 자동/수동 승계(대기실 넘기기 + 대전 중 이탈 시 판 종료 후 승계),
            로컬/온라인 공통 12초 자동 재접속 복귀
+ 16) [v5.6.0] 뿌요뿌요 싱글 모드(puyo.py): 원작 클래식 6x12(+유령줄) 4색·원작 점수·퀵턴·치기리·네온 테마 연동
 
 [저장 파일 - 모두 이 파이썬 파일과 같은 폴더]
   highscore.json / settings.json      : 기존 파일 그대로 (새 항목만 추가, 옛 파일도 읽힘)
@@ -71,7 +72,7 @@ except ImportError:
     except Exception as e:
         print(f"[경고] Pillow 설치 실패: {e}")
 
-VERSION = "5.5.3"                # 버전 표기 (시멘틱 버저닝, 멀티플레이는 MAJOR.MINOR 가 같으면 접속 가능)
+VERSION = "5.6.0"                # 버전 표기 (시멘틱 버저닝, 멀티플레이는 MAJOR.MINOR 가 같으면 접속 가능)
 
 
 class _NullNetworkManager:
@@ -112,6 +113,17 @@ except ImportError as _e:
     NET_OK = False
     MAX_PLAYERS = 40
     NetworkManager = _NullNetworkManager
+
+# 뿌요뿌요 싱글 모듈은 puyo.py 에 따로 있어요 (없어도 테트리스 정상 실행)
+try:
+    import puyo as puyomod
+    from puyo import PuyoView
+    puyomod.VERSION = VERSION
+    PUYO_OK = True
+except ImportError as _e:
+    print(f"[경고] puyo.py 를 불러올 수 없어요 (뿌요뿌요 사용 불가): {_e}")
+    PUYO_OK = False
+    PuyoView = None
 
 if PIL_OK:
     RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
@@ -2323,12 +2335,12 @@ class MenuPages:
     def build_menu(self, page):
         th = self.app.th
         s = self.app.scale
-        self.lbl(page, "NEON", 40, True, fg=th["C_CYAN"]).pack(pady=(int(24 * s), 0))
-        self.lbl(page, "TETRIS", 40, True, fg=th["C_PINK"]).pack()
+        self.lbl(page, "NEON", 38, True, fg=th["C_CYAN"]).pack(pady=(int(14 * s), 0))
+        self.lbl(page, "TETRIS", 38, True, fg=th["C_PINK"]).pack()
         best = self.app.sprint.best_ms()
         self.lbl(page, f"BEST {self.app.best_score():,}   |   SPRINT {fmt_time(best) if best else '--'}"
                  f"   |   🏆 {len(self.app.ach.unlocked)}/{len(ACHIEVEMENTS)}",
-                 9).pack(pady=(4, int(14 * s)))
+                 9).pack(pady=(4, int(10 * s)))
 
         def resume_text(base, mode):
             return base + (" (이어하기)" if self.app.mode == mode and self.app.started
@@ -2337,6 +2349,8 @@ class MenuPages:
         items = [
             (resume_text("일반 모드", "classic"), lambda: self.app.start_mode("classic")),
             (resume_text("스프린트 모드 (40줄)", "sprint"), lambda: self.app.start_mode("sprint")),
+            ("뿌요뿌요 (싱글)" if PUYO_OK else "뿌요뿌요 (모듈 없음)",
+             lambda: self.app.open_page("puyo", self.build_puyo)),
             ("기록 및 통계", lambda: self.app.open_page("stats", self.build_stats, "classic")),
             ("멀티플레이 (로컬/온라인)" if NET_OK else "멀티플레이 (통신 모듈 없음)", self.app.open_lobby),
             ("리플레이", lambda: self.app.open_page("replays", self.build_replays)),
@@ -2348,9 +2362,9 @@ class MenuPages:
             b = tk.Button(page, text=text, command=cmd, width=26, bg=th["C_BTN"],
                           fg=th["C_CYAN"], activebackground=th["C_CYAN"],
                           activeforeground=th["C_BG"], relief="flat", bd=0,
-                          font=self.app.F(13, True), pady=int(6 * s), takefocus=0,
+                          font=self.app.F(12, True), pady=int(5 * s), takefocus=0,
                           cursor="hand2")
-            b.pack(pady=int(4 * s))
+            b.pack(pady=int(3 * s))
             b.bind("<Enter>", lambda e, w=b: w.config(bg=mix(th["C_BTN"], th["C_CYAN"], 0.25)))
             b.bind("<Leave>", lambda e, w=b: w.config(bg=th["C_BTN"]))
         self.lbl(page, f"v{VERSION}   ·   F11 전체화면  ·  Esc 뒤로", 8,
@@ -2624,6 +2638,15 @@ class MenuPages:
 
     def build_calib(self, page):
         view = CalibView(self.app, page)
+        self.app.page_closer = view.close
+        self.app.page_key = view.on_key
+
+    def build_puyo(self, page):
+        if not PUYO_OK or PuyoView is None:
+            body = self.page_header(page, "NEON PUYO")
+            self.lbl(body, "puyo.py 파일을 찾을 수 없어 뿌요뿌요를 실행할 수 없어요.", 11).pack(pady=24)
+            return
+        view = PuyoView(self.app, page)
         self.app.page_closer = view.close
         self.app.page_key = view.on_key
 
@@ -4725,6 +4748,7 @@ class Tetris:
 
         _safe(self.cancel_timers, "timers")
         _safe(_cancel_extra_timers, "extra_timers")
+        _safe(self.close_page, "close_page")
         _safe(self.stop_repeat, "repeat")
         _safe(self.record_score, "record_score")
         _safe(lambda: self.finalize_game("aborted"), "finalize_game")
@@ -4975,7 +4999,7 @@ class Tetris:
 
 
 
-    STATEFUL_PAGES = ("replay_view", "calib", "lobby", "waiting")
+    STATEFUL_PAGES = ("replay_view", "calib", "lobby", "waiting", "puyo")
 
 
 
@@ -5070,7 +5094,8 @@ class Tetris:
         self.page.pack_propagate(False)
         self.page.pack(expand=True)
         builder(self.page, *args)
-        self.audio.set_track("menu")
+        if name != "puyo":
+            self.audio.set_track("menu")
 
     def refresh_page(self):
         if self.page_builder and self.screen != "game":
@@ -6161,6 +6186,8 @@ class Tetris:
         return self.menu.build_replays(page)
     def build_calib(self, page):
         return self.menu.build_calib(page)
+    def build_puyo(self, page):
+        return self.menu.build_puyo(page)
     def build_replay_view(self, page, name):
         return self.menu.build_replay_view(page, name)
     def build_achievements(self, page):
