@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NEON TETRIS 통신 모듈 v5.8.0  (tetris.py 와 같은 폴더에 두세요)
+NEON TETRIS 통신 모듈 v5.9.0  (tetris.py 와 같은 폴더에 두세요)
 - 로컬 대전: UDP 9998(방 탐색) / TCP 9999(방장 중계 유지) + 12초 재접속 복귀
 - 온라인 대전: 공개 MQTT 브로커 TLS(8883) 기반 중계 없는 직접 통신(P2P)
   · 제어(/ctrl), 공격(/atk/{cid}), 보드(/b/{cid}) 토픽 분리 → 방장 중계 부하 제거
@@ -24,7 +24,7 @@ MQTT_PORT = 8883               # 8883 = TLS 암호화 (1883 은 암호화 없음
 MQTT_TLS = True
 MQTT_ROOT = "neontetris_online_v2"
 # ---------------------------------------------------------------------
-VERSION = "5.8.0"                # tetris.py 가 시작할 때 같은 값으로 덮어써요
+VERSION = "5.9.0"                # tetris.py 가 시작할 때 같은 값으로 덮어써요
 
 # paho-mqtt: 없으면 온라인 대전만 비활성 (임포트 시 동기 pip install 차단 방지)
 MQTT_OK = False

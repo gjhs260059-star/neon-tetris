@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NEON PUYO 싱글/대전/AI 모듈 v5.8.0  (tetris.py 와 같은 폴더에 두세요)
+NEON PUYO 싱글/대전/AI 모듈 v5.9.0  (tetris.py 와 같은 폴더에 두세요)
 - 원작 클래식 6x12 보드 (+ 13번째 유령줄), 4색 고정, 3열 최상단(X) 차면 게임오버
 - 완전 원작 조작: 하드드롭/고스트 없음, 소프트드롭(+1점/칸), 벽차기·바닥차기·2연타 퀵턴, 치기리(분리 낙하)
 - 원작 점수 방식: 지운 뿌요 수 x 10 x max(1, 연쇄 보너스 + 연결 보너스 + 색 보너스) + 전삭제(+2,100점)
@@ -12,7 +12,7 @@ import random
 import collections
 import tkinter as tk
 
-VERSION = "5.8.0"                # tetris.py 가 시작할 때 같은 값으로 덮어써요
+VERSION = "5.9.0"                # tetris.py 가 시작할 때 같은 값으로 덮어써요
 
 # ==========================================================
 # 1. 상수 및 원작 점수표 (뿌요뿌요 통 / 클래식 기준)
@@ -44,6 +44,8 @@ LOCK_DELAY = 0.42                # 바닥 착지 후 자연 고정 유예 시간
 MAX_LOCK_RESETS = 6              # 착지 유예 리셋 상한
 SOFT_DROP_MS = 45                # 소프트드롭 반복 간격(ms)
 MAX_LEVEL = 15
+COUNTDOWN_NUM_MS = 700           # 3·2·1 각 표시 시간(ms, 테트리스와 동일)
+COUNTDOWN_GO_MS = 500            # START! 표시 시간(ms, 테트리스와 동일)
 
 # 네온 뿌요 팔레트 (1~4: 빨강, 초록, 파랑, 노랑)
 PUYO_COLORS = {
@@ -559,7 +561,7 @@ class PuyoView:
         self.alive = True
         self.core = self._make_core()
 
-        self.phase = "play"              # play / fall / flash / paused / over
+        self.phase = "countdown"         # countdown / play / fall / flash / paused / over
         self.start_ts = time.perf_counter()
         self.pause_ts = 0.0
         self.paused_total = 0.0
@@ -570,6 +572,10 @@ class PuyoView:
         self.phase_until = 0.0
         self.pending_groups = []
         self.flash_tick = 0
+        self.count_num = 0
+        self.count_text = ""
+        self._resume_phase = "play"
+        self._counting_from_pause = False
 
         # 이펙트 (팝 파티클 & 연쇄/전삭제 텍스트 팝업)
         self.particles = []              # [x, y, vx, vy, color, life, max_life, r]
@@ -580,18 +586,28 @@ class PuyoView:
         self.rep_job = None
         self.rep_key = None
         self.soft_job = None
+        self.count_job = None
 
         self._build_ui()
         self._update_hud()
-        self.draw()
         self.app.audio.set_track("game")
         self._schedule_loop()
+        self.begin_countdown(resume_phase="play", from_pause=False)
 
     # ---------------- 수명 / 정리 ----------------
+    def _cancel_countdown(self):
+        if self.count_job is not None:
+            try:
+                self.app.root.after_cancel(self.count_job)
+            except Exception:
+                pass
+            self.count_job = None
+
     def close(self):
         self.alive = False
         self._stop_move_rep()
         self._stop_soft_rep()
+        self._cancel_countdown()
         if self.loop_job is not None:
             try:
                 self.app.root.after_cancel(self.loop_job)
@@ -600,8 +616,57 @@ class PuyoView:
             self.loop_job = None
 
     def elapsed_sec(self):
-        now = self.pause_ts if self.phase == "paused" else time.perf_counter()
+        if self.phase == "paused" or (self.phase == "countdown" and self._counting_from_pause):
+            now = self.pause_ts
+        elif self.phase == "countdown":
+            return 0.0
+        else:
+            now = time.perf_counter()
         return max(0.0, now - self.start_ts - self.paused_total)
+
+    # ---------------- 3-2-1 카운트다운 (테트리스와 동일 타이밍) ----------------
+    def begin_countdown(self, resume_phase="play", from_pause=False):
+        self._stop_move_rep()
+        self._stop_soft_rep()
+        self._cancel_countdown()
+        self.phase = "countdown"
+        self._resume_phase = resume_phase
+        self._counting_from_pause = bool(from_pause)
+        self.count_num = 3
+        self.count_text = "3"
+        self._countdown_step()
+
+    def _countdown_step(self):
+        self.count_job = None
+        if not self.alive or self.phase != "countdown":
+            return
+        self.count_text = str(self.count_num) if self.count_num > 0 else "START!"
+        self.draw()
+        if self.count_num > 0:
+            self.count_num -= 1
+            self.count_job = self.app.root.after(COUNTDOWN_NUM_MS, self._countdown_step)
+        else:
+            self.count_job = self.app.root.after(COUNTDOWN_GO_MS, self._finish_countdown)
+
+    def _finish_countdown(self):
+        self.count_job = None
+        if not self.alive or self.phase != "countdown":
+            return
+        now = time.perf_counter()
+        if self._counting_from_pause:
+            self.paused_total += now - self.pause_ts
+        else:
+            self.start_ts = now
+        self._counting_from_pause = False
+        self.count_text = ""
+        self.phase = self._resume_phase
+        self.last_grav_ts = now
+        if self.lock_ts is not None:
+            self.lock_ts = now
+        if self.btn_pause is not None:
+            self.btn_pause.config(text="⏸ 일시정지")
+        self.app.audio.set_track("game")
+        self.draw()
 
     # ---------------- UI 구성 ----------------
     def _build_ui(self):
@@ -695,8 +760,8 @@ class PuyoView:
     def restart(self):
         self._stop_move_rep()
         self._stop_soft_rep()
+        self._cancel_countdown()
         self.core = PuyoCore()
-        self.phase = "play"
         self.start_ts = time.perf_counter()
         self.pause_ts = 0.0
         self.paused_total = 0.0
@@ -706,29 +771,28 @@ class PuyoView:
         self.pending_groups = []
         self.particles.clear()
         self.banners.clear()
-        self.btn_pause.config(text="⏸ 일시정지")
+        if self.btn_pause is not None:
+            self.btn_pause.config(text="⏸ 일시정지")
         self.app.audio.set_track("game")
         self._update_hud()
-        self.draw()
+        self.begin_countdown(resume_phase="play", from_pause=False)
 
     def toggle_pause(self):
-        if self.phase == "over":
+        if self.phase in ("over", "countdown"):
             return
         if self.phase == "paused":
-            self.paused_total += time.perf_counter() - self.pause_ts
-            self.phase = "play" if self.core.active else "fall"
-            self.last_grav_ts = time.perf_counter()
-            if self.lock_ts is not None:
-                self.lock_ts = time.perf_counter()
-            self.btn_pause.config(text="⏸ 일시정지")
-            self.app.audio.set_track("game")
-        else:
-            self._stop_move_rep()
-            self._stop_soft_rep()
-            self.pause_ts = time.perf_counter()
-            self.phase = "paused"
+            resume = "play" if self.core.active else "fall"
+            if self.btn_pause is not None:
+                self.btn_pause.config(text="⏸ 일시정지")
+            self.begin_countdown(resume_phase=resume, from_pause=True)
+            return
+        self._stop_move_rep()
+        self._stop_soft_rep()
+        self.pause_ts = time.perf_counter()
+        self.phase = "paused"
+        if self.btn_pause is not None:
             self.btn_pause.config(text="▶ 계속")
-            self.app.audio.set_track(None)
+        self.app.audio.set_track(None)
         self.draw()
 
     # ---------------- 키 입력 (app.keys + app.sens 연동) ----------------
@@ -768,6 +832,8 @@ class PuyoView:
         if not self.alive:
             return
         if self._on_extra_key(key):
+            return
+        if self.phase == "countdown":
             return
         if self._allow_pause_restart() and key == "r":
             self.restart()
@@ -1075,7 +1141,7 @@ class PuyoView:
                 )
 
         # 5) 현재 조작 중인 뿌요 쌍 (고스트 없음!)
-        if self.core.active and self.phase in ("play", "paused"):
+        if self.core.active and self.phase in ("play", "paused", "countdown"):
             (px, py), (cx, cy) = self.core.pair_cells()
             if py >= DEAD_ROW:
                 self._draw_puyo(cv, px * c, (py - DEAD_ROW) * c, c, self.core.p_color, is_pivot=True)
@@ -1096,12 +1162,18 @@ class PuyoView:
                 cv.create_text(cw / 2, by + int(24 * self.app.scale), text=sub,
                                fill=th["C_TEXT"], font=self.app.F(10, True))
 
-        # 8) 일시정지 / 게임오버 오버레이
+        # 8) 일시정지 / 카운트다운 / 게임오버 오버레이
         if self.phase == "paused":
             cv.create_rectangle(0, 0, cw, ch, fill=th["C_BG"], stipple="gray50", outline="")
             cv.create_text(cw / 2, ch * 0.46, text="PAUSED", fill=th["C_CYAN"], font=self.app.F(22, True))
             cv.create_text(cw / 2, ch * 0.56, text="일시정지 키로 계속 · R 재시작",
                            fill=th["C_TEXT"], font=self.app.F(9, True))
+        elif self.phase == "countdown":
+            cv.create_rectangle(0, 0, cw, ch, fill=th["C_BG"], stipple="gray50", outline="")
+            ct = self.count_text or "3"
+            cfont = ("Arial", max(20, int(c * 1.15)), "bold")
+            cv.create_text(cw / 2 + 2, ch * 0.48 + 2, text=ct, fill="#000000", font=cfont)
+            cv.create_text(cw / 2, ch * 0.48, text=ct, fill=th["C_CYAN"], font=cfont)
         elif self.phase == "over":
             cv.create_rectangle(0, 0, cw, ch, fill=th["C_BG"], stipple="gray50", outline="")
             cv.create_text(cw / 2, ch * 0.36, text="GAME OVER", fill=th["C_PINK"], font=self.app.F(20, True))
@@ -1256,6 +1328,7 @@ class PuyoVersusView(PuyoView):
             self.app.multi.draw_puyo_opponent(self.opp_cv, self.lbl_opp, self.btn_target)
 
     def stop_for_result(self, text=""):
+        self._cancel_countdown()
         self.phase = "over"
         self.core.active = False
         self._stop_move_rep()

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NEON CYBERPUNK TETRIS v5.8.0 (Tkinter)
+NEON CYBERPUNK TETRIS v5.9.0 (Tkinter)
 ----------------------------------
 [v2 기능 그대로 유지]
   7-bag / NEXT 3개 / HOLD / 고스트 / 락 딜레이 / SRS 월킥 / 콤보 / B2B / 레벨 모드 ON·OFF
@@ -72,7 +72,7 @@ except ImportError:
     except Exception as e:
         print(f"[경고] Pillow 설치 실패: {e}")
 
-VERSION = "5.8.0"                # 버전 표기 (시멘틱 버저닝, 멀티플레이는 MAJOR.MINOR 가 같으면 접속 가능)
+VERSION = "5.9.0"                # 버전 표기 (시멘틱 버저닝, 멀티플레이는 MAJOR.MINOR 가 같으면 접속 가능)
 
 
 class _NullNetworkManager:
@@ -2555,6 +2555,10 @@ class AIVersusController:
     def _ai_step(self):
         self.ai_job = None
         if not self.active or self.ai_core is None or not self.app.multi.net_in_match:
+            return
+        pv = self.app.multi.puyo_view
+        if self.app.counting or (pv is not None and pv.alive and pv.phase == "countdown"):
+            self.ai_job = self.app.root.after(200, self._ai_step)
             return
         ai_name = f"AI({self.ai_level})"
         atk = 0
@@ -5652,6 +5656,12 @@ class Tetris:
             fg=th["C_CYAN"], wraplength=190, font=(FONT, 9))
         self.status.pack(pady=8)
 
+        self.key_guide = tk.Label(
+            self.panel, text="", bg=th["C_PANEL"],
+            fg=mix(th["C_TEXT"], th["C_PANEL"], 0.3),
+            justify="left", anchor="w", font=(FONT, 8))
+        self.key_guide.pack(side="bottom", fill="x", pady=(2, 6))
+
         # 상대 화면 (멀티플레이일 때만 오른쪽에 표시)
         self.spec_frame = tk.Frame(self.container, bg=th["C_PANEL"])
         self.spec_title = tk.Label(self.spec_frame, text="👁 상대 화면", bg=th["C_PANEL"],
@@ -5896,6 +5906,7 @@ class Tetris:
         else:
             self.btn_mode.config(state="normal")
             self.update_mode_button()
+        self.update_key_guide()
         self.update_minsize()
         self.fit_cell()
 
@@ -6621,6 +6632,22 @@ class Tetris:
         for action, btn in self.key_buttons.items():
             key = self.keys[action]
             btn.config(text="Space" if key == "space" else key.upper())
+        self.update_key_guide()
+
+    def update_key_guide(self):
+        if not hasattr(self, "key_guide"):
+            return
+        def fk(act):
+            k = self.keys.get(act, "")
+            return "Space" if k == "space" else k.upper()
+        tail = ("Tab 대상 · V 상대 · M 음소거" if self.mode == "multi"
+                else f"일시정지: {fk('일시정지')} · R 재시작 · M 음소거")
+        txt = (
+            f"이동: {fk('왼쪽 이동')}/{fk('오른쪽 이동')}  ·  내리기: {fk('아래 이동')}\n"
+            f"회전: {fk('시계 회전')}/{fk('반시계 회전')}  ·  드롭: {fk('즉시 낙하')}\n"
+            f"홀드: {fk('홀드')}/Shift  ·  {tail}"
+        )
+        self.key_guide.config(text=txt)
 
     # ======================================================
     # 키 입력 (DAS: 길게 누르면 직접 반복 처리)
