@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NEON CYBERPUNK TETRIS v5.9.0 (Tkinter)
+NEON CYBERPUNK TETRIS v5.9.1 (Tkinter)
 ----------------------------------
 [v2 기능 그대로 유지]
   7-bag / NEXT 3개 / HOLD / 고스트 / 락 딜레이 / SRS 월킥 / 콤보 / B2B / 레벨 모드 ON·OFF
@@ -72,7 +72,7 @@ except ImportError:
     except Exception as e:
         print(f"[경고] Pillow 설치 실패: {e}")
 
-VERSION = "5.9.0"                # 버전 표기 (시멘틱 버저닝, 멀티플레이는 MAJOR.MINOR 가 같으면 접속 가능)
+VERSION = "5.9.1"                # 버전 표기 (시멘틱 버저닝, 멀티플레이는 MAJOR.MINOR 가 같으면 접속 가능)
 
 
 class _NullNetworkManager:
@@ -6598,6 +6598,7 @@ class Tetris:
         if self.settings.winfo_ismapped():
             self.settings.pack_forget()
             self.mini.pack(before=self.status, pady=(10, 0))
+            self.key_guide.pack(side="bottom", fill="x", pady=(2, 6))
             self.waiting_for = None
             self.status.config(text="")
             if self.started and not self.game_over:
@@ -6609,6 +6610,7 @@ class Tetris:
             if self.started and not self.paused:
                 self.pause()
             self.mini.pack_forget()
+            self.key_guide.pack_forget()
             self.settings.pack(before=self.status, fill="x", pady=6)
 
     def open_key_settings(self):
