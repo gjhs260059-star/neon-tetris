@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NEON PUYO 싱글 모듈 v5.6.0  (tetris.py 와 같은 폴더에 두세요)
+NEON PUYO 싱글/대전/AI 모듈 v5.8.0  (tetris.py 와 같은 폴더에 두세요)
 - 원작 클래식 6x12 보드 (+ 13번째 유령줄), 4색 고정, 3열 최상단(X) 차면 게임오버
 - 완전 원작 조작: 하드드롭/고스트 없음, 소프트드롭(+1점/칸), 벽차기·바닥차기·2연타 퀵턴, 치기리(분리 낙하)
 - 원작 점수 방식: 지운 뿌요 수 x 10 x max(1, 연쇄 보너스 + 연결 보너스 + 색 보너스) + 전삭제(+2,100점)
@@ -12,7 +12,7 @@ import random
 import collections
 import tkinter as tk
 
-VERSION = "5.6.0"                # tetris.py 가 시작할 때 같은 값으로 덮어써요
+VERSION = "5.8.0"                # tetris.py 가 시작할 때 같은 값으로 덮어써요
 
 # ==========================================================
 # 1. 상수 및 원작 점수표 (뿌요뿌요 통 / 클래식 기준)
@@ -23,6 +23,7 @@ PUYO_TOTAL_H = 13                # row 0 = 13번째 유령줄(연쇄 제외), ro
 SPAWN_X = 2                      # 3번째 열 (0-based)
 DEAD_ROW = 1                     # 가시 맨 위 행 (X 마크)
 NUM_COLORS = 4                   # 4색 고정 (1:빨강, 2:초록, 3:파랑, 4:노랑)
+OJAMA_COLOR = 5                  # 대전 전용 방해뿌요 (그룹으로 묶이지 않음)
 
 # 방향: 0=위, 1=오른쪽, 2=아래, 3=왼쪽 (시계 방향)
 DIR_OFFSETS = ((0, -1), (1, 0), (0, 1), (-1, 0))
@@ -50,6 +51,7 @@ PUYO_COLORS = {
     2: ("#2BFF88", "#A8FFCE", "#0C7A3D"),   # 네온 그린
     3: ("#29C7FF", "#A8E8FF", "#0E5A8A"),   # 네온 블루/시안
     4: ("#FFD93D", "#FFF2A8", "#8F6B00"),   # 네온 옐로우
+    5: ("#9AA3B8", "#E6ECF8", "#4A5264"),   # 방해뿌요 (회색/실버)
 }
 
 
@@ -83,18 +85,84 @@ def calc_puyo_score(groups, chain):
     return total_puyos * 10 * mult, total_puyos, mult, (cb, gb, colb)
 
 
+def draw_puyo(cv, x0, y0, size, color_id, links=0, flash=False, is_pivot=False, dim=False, bg="#080814"):
+    """네온 젤리 뿌요 1칸 그리기 (싱글/대전/관전 공용).
+    links 비트마스크: 1=위, 2=오른, 4=아래, 8=왼 (방해뿌요 5는 연결 안 함)"""
+    base, hi, dark = PUYO_COLORS.get(color_id, PUYO_COLORS[5])
+    if dim:
+        base = _mix_hex(base, bg, 0.58)
+        hi = _mix_hex(hi, bg, 0.58)
+        dark = _mix_hex(dark, bg, 0.58)
+    fill = "#FFFFFF" if flash else base
+    pad = max(1, int(size * 0.08))
+
+    # 방해뿌요는 인접 연결 브릿지 없음
+    if not flash and color_id != OJAMA_COLOR and links:
+        cx = x0 + size * 0.5
+        cy = y0 + size * 0.5
+        half = size * 0.5 - pad
+        if links & 1:
+            cv.create_rectangle(cx - half * 0.72, y0, cx + half * 0.72, cy, fill=fill, outline="")
+        if links & 2:
+            cv.create_rectangle(cx, cy - half * 0.72, x0 + size, cy + half * 0.72, fill=fill, outline="")
+        if links & 4:
+            cv.create_rectangle(cx - half * 0.72, cy, cx + half * 0.72, y0 + size, fill=fill, outline="")
+        if links & 8:
+            cv.create_rectangle(x0, cy - half * 0.72, cx, cy + half * 0.72, fill=fill, outline="")
+
+    # 본체 원
+    cv.create_oval(
+        x0 + pad, y0 + pad, x0 + size - pad, y0 + size - pad,
+        fill=fill, outline=hi if is_pivot else dark, width=2 if is_pivot else 1,
+    )
+    if flash or size < 10:
+        return
+
+    # 상단 네온 하이라이트
+    cv.create_oval(
+        x0 + size * 0.22, y0 + size * 0.16,
+        x0 + size * 0.48, y0 + size * 0.34,
+        fill=hi, outline="",
+    )
+
+    if color_id == OJAMA_COLOR:
+        # 방해뿌요는 반투명 느낌의 안쪽 링으로 구분
+        ip = max(2, int(size * 0.24))
+        cv.create_oval(
+            x0 + ip, y0 + ip, x0 + size - ip, y0 + size - ip,
+            fill="", outline=dark, width=1,
+        )
+        return
+
+    # 귀여운 눈동자
+    ey1 = y0 + size * 0.38
+    ey2 = y0 + size * 0.62
+    ex_l1, ex_l2 = x0 + size * 0.25, x0 + size * 0.45
+    ex_r1, ex_r2 = x0 + size * 0.55, x0 + size * 0.75
+    cv.create_oval(ex_l1, ey1, ex_l2, ey2, fill="#FFFFFF", outline="")
+    cv.create_oval(ex_r1, ey1, ex_r2, ey2, fill="#FFFFFF", outline="")
+    pw = max(1.5, size * 0.08)
+    cv.create_oval(ex_l1 + pw, ey1 + pw, ex_l2 - pw * 0.4, ey2 - pw * 0.4, fill="#10121C", outline="")
+    cv.create_oval(ex_r1 + pw * 0.4, ey1 + pw, ex_r2 - pw, ey2 - pw * 0.4, fill="#10121C", outline="")
+
+
 # ==========================================================
 # 2. PuyoCore — 순수 게임 로직 (Tkinter 무의존)
 # ==========================================================
 class PuyoCore:
     """뿌요뿌요 싱글 게임 규칙·보드·연쇄·원작 점수 전담."""
 
-    def __init__(self, seed=None):
+    def __init__(self, seed=None, puyo_div=70, puyo_max_drop=30):
         self.seed = seed if seed is not None else random.getrandbits(32)
+        self.puyo_div = max(1, int(puyo_div))
+        self.puyo_max_drop = max(1, int(puyo_max_drop))
         self.rng = random.Random(self.seed)
+        self.ojama_rng = random.Random(self.seed ^ 0x5A3C9E17)
         self.reset()
 
     def reset(self):
+        self.rng = random.Random(self.seed)
+        self.ojama_rng = random.Random(self.seed ^ 0x5A3C9E17)
         self.board = [[0] * PUYO_W for _ in range(PUYO_TOTAL_H)]
         self.queue = collections.deque()
         self.score = 0
@@ -104,6 +172,8 @@ class PuyoCore:
         self.max_chain = 0
         self.all_clears = 0
         self.pairs_placed = 0
+        self.incoming = 0
+        self.attack_carry = 0
         self.game_over = False
         self.active = False
 
@@ -288,7 +358,7 @@ class PuyoCore:
         for y in range(DEAD_ROW, PUYO_TOTAL_H):
             for x in range(PUYO_W):
                 color = self.board[y][x]
-                if color == 0 or visited[y][x]:
+                if color == 0 or color == OJAMA_COLOR or visited[y][x]:
                     continue
                 comp = []
                 dq = collections.deque([(x, y)])
@@ -316,13 +386,35 @@ class PuyoCore:
             self.max_chain = self.chain
         gained, puyos, mult, bonuses = calc_puyo_score(groups, self.chain)
         cells = []
+        popped_set = set()
         for color, comp in groups:
             for x, y in comp:
                 self.board[y][x] = 0
                 cells.append((x, y, color))
+                popped_set.add((x, y))
+        # 인접 가시 영역 방해뿌요(5) 함께 제거 (유령줄 제외)
+        ojama_cells = []
+        seen_ojama = set()
+        for x, y in popped_set:
+            for dx, dy in DIR_OFFSETS:
+                nx, ny = x + dx, y + dy
+                if (0 <= nx < PUYO_W and DEAD_ROW <= ny < PUYO_TOTAL_H
+                        and (nx, ny) not in seen_ojama
+                        and self.board[ny][nx] == OJAMA_COLOR):
+                    self.board[ny][nx] = 0
+                    seen_ojama.add((nx, ny))
+                    ojama_cells.append((nx, ny, OJAMA_COLOR))
         self.score += gained
         self.cleared_puyos += puyos
         level_up = self.update_level(elapsed_sec)
+
+        # 공격력 계산 + 즉시 상쇄 (소프트드롭 점수 미포함)
+        total_pts = gained + self.attack_carry
+        raw_atk = total_pts // self.puyo_div
+        self.attack_carry = total_pts % self.puyo_div
+        canceled = min(self.incoming, raw_atk)
+        self.incoming -= canceled
+        attack = raw_atk - canceled
         return {
             "chain": self.chain,
             "gained": gained,
@@ -331,7 +423,49 @@ class PuyoCore:
             "bonuses": bonuses,
             "level_up": level_up,
             "cells": cells,
+            "ojama_cells": ojama_cells,
+            "attack": attack,
+            "canceled": canceled,
         }
+
+    def add_incoming(self, count):
+        """받을 방해뿌요 누적"""
+        n = max(0, int(count))
+        if n > 0:
+            self.incoming += n
+
+    def drop_incoming(self):
+        """받은 방해뿌요를 한 번에 최대 puyo_max_drop 개까지 낙하.
+        꽉 찬 줄(6개 단위) + 나머지 무작위 열 배치 후 중력 적용. 배치된 개수 반환."""
+        if self.incoming <= 0:
+            return 0
+        drop_n = min(self.incoming, self.puyo_max_drop)
+        self.incoming -= drop_n
+        full_rows = drop_n // PUYO_W
+        rem = drop_n % PUYO_W
+        col_counts = [full_rows] * PUYO_W
+        if rem > 0:
+            for col in self.ojama_rng.sample(range(PUYO_W), rem):
+                col_counts[col] += 1
+        placed = 0
+        for x in range(PUYO_W):
+            need = col_counts[x]
+            if need <= 0:
+                continue
+            # 위쪽(row 0..12) 빈 칸에 채우고, 공간 부족분은 버림
+            empty_ys = [y for y in range(PUYO_TOTAL_H) if self.board[y][x] == 0]
+            for y in empty_ys[:need]:
+                self.board[y][x] = OJAMA_COLOR
+                placed += 1
+        if placed > 0:
+            self.apply_gravity()
+        return placed
+
+    def board_snapshot(self):
+        """네트워크 전송용 9원소 스냅샷 (b, pi, r, x, y, sc, ln, inc, 'p')"""
+        b = "".join(str(self.board[y][x]) for y in range(PUYO_TOTAL_H) for x in range(PUYO_W))
+        pi = (self.p_color * 10 + self.c_color) if self.active else -1
+        return (b, pi, self.pdir, self.px, self.py, self.score, self.cleared_puyos, self.incoming, "p")
 
     def is_board_empty(self):
         """가시 보드(row 1..12)가 완전히 비었는지 (전삭제 판정)"""
@@ -342,19 +476,37 @@ class PuyoCore:
         return True
 
     def finish_chain_cycle(self):
-        """연쇄가 끝난 직후 호출: 전삭제 보너스 체크 + 게임오버 판정 + 다음 쌍 생성.
-        반환: {"all_clear": bool, "game_over": bool}"""
+        """연쇄가 끝난 직후 호출: 전삭제 보너스 → (0연쇄 시) 방해뿌요 낙하 → 게임오버 판정 → 다음 쌍 생성.
+        반환: {"all_clear": bool, "game_over": bool, "dropped_ojama": int, "ac_attack": int, "ac_canceled": int}"""
         all_clear = False
+        ac_attack = 0
+        ac_canceled = 0
         if self.chain > 0 and self.is_board_empty():
             all_clear = True
             self.all_clears += 1
             self.score += ALL_CLEAR_BONUS
+            total_pts = ALL_CLEAR_BONUS + self.attack_carry
+            raw_ac = total_pts // self.puyo_div
+            self.attack_carry = total_pts % self.puyo_div
+            ac_canceled = min(self.incoming, raw_ac)
+            self.incoming -= ac_canceled
+            ac_attack = raw_ac - ac_canceled
+        # 원작 규칙: 뿌요를 못 터뜨린 턴(0연쇄)에만 남은 incoming 낙하
+        dropped_ojama = 0
+        if self.chain == 0 and self.incoming > 0:
+            dropped_ojama = self.drop_incoming()
         if self.board[DEAD_ROW][SPAWN_X] != 0:
             self.game_over = True
             self.active = False
-            return {"all_clear": all_clear, "game_over": True}
+            return {
+                "all_clear": all_clear, "game_over": True,
+                "dropped_ojama": dropped_ojama, "ac_attack": ac_attack, "ac_canceled": ac_canceled,
+            }
         ok = self.spawn_pair()
-        return {"all_clear": all_clear, "game_over": not ok}
+        return {
+            "all_clear": all_clear, "game_over": not ok,
+            "dropped_ojama": dropped_ojama, "ac_attack": ac_attack, "ac_canceled": ac_canceled,
+        }
 
     def update_level(self, elapsed_sec=0.0):
         """삭제 뿌요 수(28개당 +1)와 경과 시간(45초당 +1)으로 점진 가속. 레벨업 시 True."""
@@ -373,12 +525,39 @@ class PuyoCore:
 class PuyoView:
     """NEON TETRIS 앱의 페이지 영역 위에서 동작하는 뿌요뿌요 싱글 뷰."""
 
+    def _make_core(self):
+        return PuyoCore()
+
+    def _header_title(self):
+        return "NEON PUYO  (싱글)"
+
+    def _header_back(self):
+        return self.app.show_menu
+
+    def _allow_pause_restart(self):
+        return True
+
+    def _build_extra_panel(self, main):
+        pass
+
+    def _on_chain_clear(self, res):
+        pass
+
+    def _on_cycle_done(self, res):
+        pass
+
+    def _on_extra_key(self, key):
+        return False
+
+    def _update_extra_hud(self):
+        pass
+
     def __init__(self, app, page):
         self.app = app
         self.page = page
         self.th = app.th
         self.alive = True
-        self.core = PuyoCore()
+        self.core = self._make_core()
 
         self.phase = "play"              # play / fall / flash / paused / over
         self.start_ts = time.perf_counter()
@@ -428,7 +607,7 @@ class PuyoView:
     def _build_ui(self):
         th = self.th
         s = self.app.scale
-        body = self.app.page_header(self.page, "NEON PUYO  (싱글)", back=self.app.show_menu)
+        body = self.app.page_header(self.page, self._header_title(), back=self._header_back())
 
         main = tk.Frame(body, bg=th["C_PANEL"])
         main.pack(expand=True, fill="both")
@@ -476,14 +655,16 @@ class PuyoView:
         self.lbl_clear = self._stat_row(info_box, 2, "CLEARED", "0")
         self.lbl_ac = self._stat_row(info_box, 3, "ALL CLEAR", "0")
 
-        # 버튼
-        btns = tk.Frame(right, bg=th["C_PANEL"])
-        btns.pack(fill="x", pady=(4, 10))
-        self.btn_pause = self.app.make_button(
-            btns, "⏸ 일시정지", self.toggle_pause, width=10, font=self.app.F(9, True))
-        self.btn_pause.pack(side="left", padx=(0, 4))
-        self.app.make_button(
-            btns, "↻ 재시작", self.restart, width=9, font=self.app.F(9, True)).pack(side="left")
+        # 버튼 (대전에서는 일시정지/재시작 숨김)
+        self.btn_pause = None
+        if self._allow_pause_restart():
+            btns = tk.Frame(right, bg=th["C_PANEL"])
+            btns.pack(fill="x", pady=(4, 10))
+            self.btn_pause = self.app.make_button(
+                btns, "⏸ 일시정지", self.toggle_pause, width=10, font=self.app.F(9, True))
+            self.btn_pause.pack(side="left", padx=(0, 4))
+            self.app.make_button(
+                btns, "↻ 재시작", self.restart, width=9, font=self.app.F(9, True)).pack(side="left")
 
         # 조작 안내 (현재 테트리스 설정 키 연동 표시)
         k = self.app.keys
@@ -500,6 +681,7 @@ class PuyoView:
             fg=_mix_hex(th["C_TEXT"], th["C_PANEL"], 0.3),
             justify="left", anchor="w",
         ).pack(fill="x", side="bottom", pady=(6, 0))
+        self._build_extra_panel(main)
 
     def _stat_row(self, parent, row, title, val):
         th = self.th
@@ -585,15 +767,17 @@ class PuyoView:
     def on_key(self, key):
         if not self.alive:
             return
-        if key == "r":
+        if self._on_extra_key(key):
+            return
+        if self._allow_pause_restart() and key == "r":
             self.restart()
             return
         act = self._action_of(key)
-        if act == "일시정지":
+        if self._allow_pause_restart() and act == "일시정지":
             self.toggle_pause()
             return
         if self.phase == "over":
-            if key in ("space", "return"):
+            if self._allow_pause_restart() and key in ("space", "return"):
                 self.restart()
             return
         if self.phase != "play" or not self.core.active:
@@ -701,6 +885,7 @@ class PuyoView:
                 self.last_grav_ts = time.perf_counter()
                 self.lock_ts = None
                 self.lock_resets = 0
+            self._on_cycle_done(res)
             self._update_hud()
         self.draw()
 
@@ -742,6 +927,7 @@ class PuyoView:
         if res["level_up"]:
             self.app.play("levelup")
 
+        self._on_chain_clear(res)
         # 중력 적용 후 다음 연쇄 검사
         dropped = self.core.apply_gravity()
         self._update_hud()
@@ -829,53 +1015,10 @@ class PuyoView:
         self.lbl_chain.config(text=str(self.core.max_chain))
         self.lbl_clear.config(text=str(self.core.cleared_puyos))
         self.lbl_ac.config(text=str(self.core.all_clears))
+        self._update_extra_hud()
 
     def _draw_puyo(self, cv, x0, y0, size, color_id, links=0, flash=False, is_pivot=False):
-        """네온 젤리 뿌요 1칸 그리기.
-        links 비트마스크: 1=위, 2=오른, 4=아래, 8=왼 (같은 색 인접 시 부드럽게 연결)"""
-        base, hi, dark = PUYO_COLORS[color_id]
-        fill = "#FFFFFF" if flash else base
-        pad = max(2, int(size * 0.08))
-
-        # 인접 같은 색 연결 브릿지
-        if not flash:
-            cx = x0 + size * 0.5
-            cy = y0 + size * 0.5
-            half = size * 0.5 - pad
-            if links & 1:
-                cv.create_rectangle(cx - half * 0.72, y0, cx + half * 0.72, cy, fill=fill, outline="")
-            if links & 2:
-                cv.create_rectangle(cx, cy - half * 0.72, x0 + size, cy + half * 0.72, fill=fill, outline="")
-            if links & 4:
-                cv.create_rectangle(cx - half * 0.72, cy, cx + half * 0.72, y0 + size, fill=fill, outline="")
-            if links & 8:
-                cv.create_rectangle(x0, cy - half * 0.72, cx, cy + half * 0.72, fill=fill, outline="")
-
-        # 본체 원
-        cv.create_oval(
-            x0 + pad, y0 + pad, x0 + size - pad, y0 + size - pad,
-            fill=fill, outline=hi if is_pivot else dark, width=2 if is_pivot else 1,
-        )
-        if flash:
-            return
-
-        # 상단 네온 하이라이트
-        cv.create_oval(
-            x0 + size * 0.22, y0 + size * 0.16,
-            x0 + size * 0.48, y0 + size * 0.34,
-            fill=hi, outline="",
-        )
-
-        # 귀여운 눈동자 (색별 살짝 다른 형태 → 시인성 향상)
-        ey1 = y0 + size * 0.38
-        ey2 = y0 + size * 0.62
-        ex_l1, ex_l2 = x0 + size * 0.25, x0 + size * 0.45
-        ex_r1, ex_r2 = x0 + size * 0.55, x0 + size * 0.75
-        cv.create_oval(ex_l1, ey1, ex_l2, ey2, fill="#FFFFFF", outline="")
-        cv.create_oval(ex_r1, ey1, ex_r2, ey2, fill="#FFFFFF", outline="")
-        pw = max(2, size * 0.08)
-        cv.create_oval(ex_l1 + pw, ey1 + pw, ex_l2 - pw * 0.4, ey2 - pw * 0.4, fill="#10121C", outline="")
-        cv.create_oval(ex_r1 + pw * 0.4, ey1 + pw, ex_r2 - pw, ey2 - pw * 0.4, fill="#10121C", outline="")
+        draw_puyo(cv, x0, y0, size, color_id, links=links, flash=flash, is_pivot=is_pivot)
 
     def draw(self):
         if not self.alive:
@@ -917,14 +1060,15 @@ class PuyoView:
                 if col == 0:
                     continue
                 links = 0
-                if y > DEAD_ROW and board[y - 1][x] == col:
-                    links |= 1
-                if x + 1 < PUYO_W and board[y][x + 1] == col:
-                    links |= 2
-                if y + 1 < PUYO_TOTAL_H and board[y + 1][x] == col:
-                    links |= 4
-                if x > 0 and board[y][x - 1] == col:
-                    links |= 8
+                if col != OJAMA_COLOR:
+                    if y > DEAD_ROW and board[y - 1][x] == col:
+                        links |= 1
+                    if x + 1 < PUYO_W and board[y][x + 1] == col:
+                        links |= 2
+                    if y + 1 < PUYO_TOTAL_H and board[y + 1][x] == col:
+                        links |= 4
+                    if x > 0 and board[y][x - 1] == col:
+                        links |= 8
                 self._draw_puyo(
                     cv, x * c, vy * c, c, col,
                     links=links, flash=(flash_on and (x, y) in flash_set),
@@ -988,3 +1132,222 @@ class PuyoView:
             snc = int(nc * 0.76)
             self._draw_puyo(ncv, nc * 2.5, nc * 0.65, snc, cc2)
             self._draw_puyo(ncv, nc * 2.5, nc * 0.65 + snc * 1.05, snc, pc2, is_pivot=True)
+
+
+# ==========================================================
+# 4. PuyoVersusView — 뿌뿌전·뿌테전 멀티플레이 대전 뷰
+# ==========================================================
+class PuyoVersusView(PuyoView):
+    """멀티플레이 뿌요 참가자용 대전 화면 (일시정지·재시작 비활성, 방해뿌요·상대 보드 표시)."""
+
+    def __init__(self, app, page, seed, rules=None):
+        self._match_seed = seed
+        self._match_rules = rules if isinstance(rules, dict) else {}
+        self.lbl_inc = None
+        self.lbl_status = None
+        self.lbl_opp = None
+        self.btn_target = None
+        self.opp_cv = None
+        super().__init__(app, page)
+
+    def _make_core(self):
+        return PuyoCore(
+            seed=self._match_seed,
+            puyo_div=int(self._match_rules.get("puyo_div", 70)),
+            puyo_max_drop=int(self._match_rules.get("puyo_max_drop", 30)),
+        )
+
+    def _header_title(self):
+        return "NEON PUYO  (대전)"
+
+    def _header_back(self):
+        return self._confirm_leave
+
+    def _allow_pause_restart(self):
+        return False
+
+    def _confirm_leave(self):
+        self.app.go_menu()
+
+    def _build_extra_panel(self, main):
+        th = self.th
+        s = self.app.scale
+        vs = tk.Frame(main, bg=th["C_PANEL"], width=int(180 * s))
+        vs.pack(side="left", fill="y", padx=(6, 8), pady=4)
+
+        self.app.lbl(vs, "INCOMING", 9, True, fg=th["C_PINK"], anchor="w").pack(fill="x")
+        self.lbl_inc = self.app.lbl(vs, "0", 18, True, fg=th["C_CYAN"], anchor="w")
+        self.lbl_inc.pack(fill="x", pady=(0, 8))
+
+        self.lbl_status = self.app.lbl(
+            vs, "대전 진행 중!", 8, fg=th["C_TEXT"], justify="left", anchor="w", wraplength=int(170 * s)
+        )
+        self.lbl_status.pack(fill="x", pady=(0, 8))
+
+        self.btn_target = self.app.make_button(
+            vs, "대상: 랜덤 (Tab)", self.app.multi.cycle_target, width=16, font=self.app.F(8, True)
+        )
+        self.btn_target.pack(fill="x", pady=(0, 4))
+        self.app.make_button(
+            vs, "🏳 서렌 (항복)", self.app.multi.surrender, width=16, font=self.app.F(8, True)
+        ).pack(fill="x", pady=(0, 6))
+
+        self.lbl_opp = self.app.lbl(vs, "상대 화면 (V)", 9, True, fg=th["C_CYAN"], anchor="w")
+        self.lbl_opp.pack(fill="x", pady=(4, 2))
+        sc = max(8, int(self.cell * 0.44))
+        self.opp_cv = tk.Canvas(
+            vs, width=10 * sc, height=20 * sc, bg=th["C_BG"],
+            highlightthickness=1, highlightbackground=th["C_GRID"],
+        )
+        self.opp_cv.pack(anchor="w")
+        self.refresh_opponent()
+
+    def _on_extra_key(self, key):
+        if key == "tab":
+            self.app.multi.cycle_target()
+            self.refresh_opponent()
+            return True
+        if key == "v":
+            self.app.multi.cycle_spec()
+            self.refresh_opponent()
+            return True
+        return False
+
+    def _on_chain_clear(self, res):
+        atk = int(res.get("attack", 0))
+        if atk > 0:
+            self.app.multi.send_puyo_attack(atk)
+
+    def _on_cycle_done(self, res):
+        ac_atk = int(res.get("ac_attack", 0))
+        if ac_atk > 0:
+            self.app.multi.send_puyo_attack(ac_atk)
+        if res.get("dropped_ojama", 0) > 0:
+            self.app.play("lock")
+            self._add_banner("방해뿌요!", f"{res['dropped_ojama']}개 낙하", self.th["C_PINK"])
+        if res.get("game_over"):
+            self.app.multi.on_puyo_dead()
+
+    def _update_extra_hud(self):
+        if self.lbl_inc is not None:
+            inc = self.core.incoming
+            self.lbl_inc.config(
+                text=f"⚠ {inc}개" if inc > 0 else "0",
+                fg=self.th["C_PINK"] if inc > 0 else self.th["C_CYAN"],
+            )
+
+    def receive_attack(self, sender, count):
+        if not self.alive or self.phase == "over":
+            return
+        self.core.add_incoming(count)
+        self.set_status(f"⚠ {sender} 에게 방해뿌요 {count}개 공격 받음!")
+        self._update_hud()
+        self.draw()
+
+    def set_status(self, text):
+        if self.alive and self.lbl_status is not None:
+            try:
+                self.lbl_status.config(text=text)
+            except Exception:
+                pass
+
+    def refresh_opponent(self):
+        if self.alive and self.opp_cv is not None:
+            self.app.multi.draw_puyo_opponent(self.opp_cv, self.lbl_opp, self.btn_target)
+
+    def stop_for_result(self, text=""):
+        self.phase = "over"
+        self.core.active = False
+        self._stop_move_rep()
+        self._stop_soft_rep()
+        if text:
+            self.set_status(text)
+        self.draw()
+
+
+# ==========================================================
+# 5. PuyoAI — 순수 Python 휴리스틱 뿌요 AI (난이도 4단계)
+# ==========================================================
+PUYO_AI_LEVELS = {
+    "초급": {"step_ms": 580, "noise": 45.0},
+    "중급": {"step_ms": 340, "noise": 16.0},
+    "상급": {"step_ms": 200, "noise": 4.0},
+    "마스터": {"step_ms": 115, "noise": 0.0},
+}
+
+
+class PuyoAI:
+    """현재 뿌요 쌍의 모든 회전(4)×열(6) 착지를 가상 시뮬레이션해 최적 수를 선택."""
+
+    def __init__(self, level="중급"):
+        self.level = level if level in PUYO_AI_LEVELS else "중급"
+        self.cfg = PUYO_AI_LEVELS[self.level]
+        self.rng = random.Random()
+
+    def _clone(self, core):
+        c = PuyoCore(seed=core.seed, puyo_div=core.puyo_div, puyo_max_drop=core.puyo_max_drop)
+        c.board = [row[:] for row in core.board]
+        c.px, c.py, c.pdir = core.px, core.py, core.pdir
+        c.p_color, c.c_color = core.p_color, core.c_color
+        c.active = core.active
+        c.incoming = core.incoming
+        c.attack_carry = core.attack_carry
+        return c
+
+    def _eval_board(self, board, chain_score, chains):
+        heights = []
+        adj_same = 0
+        for x in range(PUYO_W):
+            h = 0
+            for y in range(DEAD_ROW, PUYO_TOTAL_H):
+                col = board[y][x]
+                if col != 0:
+                    if h == 0:
+                        h = PUYO_TOTAL_H - y
+                    if col != OJAMA_COLOR:
+                        if x + 1 < PUYO_W and board[y][x + 1] == col:
+                            adj_same += 1
+                        if y + 1 < PUYO_TOTAL_H and board[y + 1][x] == col:
+                            adj_same += 1
+            heights.append(h)
+        max_h = max(heights) if heights else 0
+        col2_h = heights[SPAWN_X] if len(heights) > SPAWN_X else 0
+        bump = sum(abs(heights[i] - heights[i + 1]) for i in range(PUYO_W - 1))
+        death_pen = 500.0 if board[DEAD_ROW][SPAWN_X] != 0 else 0.0
+        return (chain_score * 0.25 + chains * 28.0 + adj_same * 11.0
+                - max_h * 7.5 - col2_h * 14.0 - bump * 2.5 - death_pen)
+
+    def choose_placement(self, core):
+        """(target_x, target_dir) 반환. 가능한 수가 없으면 (core.px, core.pdir)."""
+        if not core.active or core.game_over:
+            return core.px, core.pdir
+        best = None
+        best_score = -1e18
+        noise = self.cfg["noise"]
+        for d in range(4):
+            for x in range(PUYO_W):
+                sim = self._clone(core)
+                if not sim._pair_fits(x, DEAD_ROW, d):
+                    continue
+                sim.px, sim.py, sim.pdir = x, DEAD_ROW, d
+                while sim.gravity_step():
+                    pass
+                sim.lock_pair()
+                c_score = 0
+                chains = 0
+                while True:
+                    gr = sim.find_groups()
+                    if not gr:
+                        break
+                    r = sim.clear_groups(gr)
+                    if r:
+                        c_score += r["gained"]
+                        chains += 1
+                    sim.apply_gravity()
+                sc = self._eval_board(sim.board, c_score, chains)
+                if noise > 0:
+                    sc += self.rng.uniform(-noise, noise)
+                if sc > best_score:
+                    best_score = sc
+                    best = (x, d)
+        return best if best is not None else (core.px, core.pdir)

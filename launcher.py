@@ -209,10 +209,8 @@ def launch_game(game):
     if not getattr(sys, "frozen", False):
         subprocess.Popen([sys.executable, game], cwd=BASE_DIR)
         return
-    py = shutil.which("pythonw") or shutil.which("python")
-    if py and os.path.abspath(py) != os.path.abspath(sys.executable):
-        subprocess.Popen([py, game], cwd=BASE_DIR)
-        return
+    # PyInstaller EXE(frozen): 내장 인터프리터·패키지(tkinter, paho-mqtt, Pillow)로 직접 실행
+    # (Windows Store 가짜 python.exe 스텁 호출 및 외부 환경 패키지 누락 방지)
     os.chdir(BASE_DIR)
     if BASE_DIR not in sys.path:
         sys.path.insert(0, BASE_DIR)

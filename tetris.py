@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NEON CYBERPUNK TETRIS v5.6.0 (Tkinter)
+NEON CYBERPUNK TETRIS v5.8.0 (Tkinter)
 ----------------------------------
 [v2 기능 그대로 유지]
   7-bag / NEXT 3개 / HOLD / 고스트 / 락 딜레이 / SRS 월킥 / 콤보 / B2B / 레벨 모드 ON·OFF
@@ -72,7 +72,7 @@ except ImportError:
     except Exception as e:
         print(f"[경고] Pillow 설치 실패: {e}")
 
-VERSION = "5.6.0"                # 버전 표기 (시멘틱 버저닝, 멀티플레이는 MAJOR.MINOR 가 같으면 접속 가능)
+VERSION = "5.8.0"                # 버전 표기 (시멘틱 버저닝, 멀티플레이는 MAJOR.MINOR 가 같으면 접속 가능)
 
 
 class _NullNetworkManager:
@@ -117,13 +117,19 @@ except ImportError as _e:
 # 뿌요뿌요 싱글 모듈은 puyo.py 에 따로 있어요 (없어도 테트리스 정상 실행)
 try:
     import puyo as puyomod
-    from puyo import PuyoView
+    from puyo import PuyoView, PuyoVersusView, PuyoAI, PUYO_AI_LEVELS, PuyoCore, draw_puyo, PUYO_W, PUYO_VISIBLE_H, PUYO_TOTAL_H, DEAD_ROW as PUYO_DEAD_ROW, OJAMA_COLOR as PUYO_OJAMA
     puyomod.VERSION = VERSION
     PUYO_OK = True
 except ImportError as _e:
     print(f"[경고] puyo.py 를 불러올 수 없어요 (뿌요뿌요 사용 불가): {_e}")
     PUYO_OK = False
     PuyoView = None
+    PuyoVersusView = None
+    draw_puyo = None
+    PuyoAI = None
+    PUYO_AI_LEVELS = {}
+    PuyoCore = None
+    PUYO_W, PUYO_VISIBLE_H, PUYO_TOTAL_H, PUYO_DEAD_ROW, PUYO_OJAMA = 6, 12, 13, 1, 5
 
 if PIL_OK:
     RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
@@ -610,7 +616,8 @@ MAX_GARBAGE_PER_LOCK = 8               # 한 번 고정될 때 올라오는 방�
 
 # 멀티플레이 공격 규칙 (방장이 정해 모든 참가자에게 똑같이 적용). 기본값 = 위 상수와 동일
 DEFAULT_RULES = {"attack": [0, 1, 2, 4], "tspin_mult": 2, "b2b": 1,
-                 "combo_pct": 100, "pc": 10, "max_garbage": MAX_GARBAGE_PER_LOCK}
+                 "combo_pct": 100, "pc": 10, "max_garbage": MAX_GARBAGE_PER_LOCK,
+                 "puyo_div": 70, "t2p": 6, "p2t": 6, "puyo_max_drop": 30}
 RULE_PRESETS = {
     "기본": DEFAULT_RULES,
     "뉴비": {"attack": [0, 1, 1, 2], "tspin_mult": 1, "b2b": 0,
@@ -621,7 +628,8 @@ RULE_PRESETS = {
                   "combo_pct": 250, "pc": 10, "max_garbage": 8},
 }
 RULE_LIMITS = {"attack": (0, 20), "tspin_mult": (0, 6), "b2b": (0, 10),
-               "combo_pct": (0, 500), "pc": (0, 40), "max_garbage": (1, 20)}
+               "combo_pct": (0, 500), "pc": (0, 40), "max_garbage": (1, 20),
+               "puyo_div": (10, 500), "t2p": (1, 30), "p2t": (1, 30), "puyo_max_drop": (6, 60)}
 
 
 LIMIT_KEYS = [("no_tspin", "T-스핀 금지"), ("no_hold", "홀드 금지"), ("no_ghost", "고스트 숨김")]
@@ -642,7 +650,8 @@ def sanitize_limits(data):
 def rules_text(r):
     a = r["attack"]
     return (f"싱글 {a[0]} / 더블 {a[1]} / 트리플 {a[2]} / 테트리스 {a[3]} · T-스핀 ×{r['tspin_mult']} · "
-            f"B2B +{r['b2b']} · 콤보 {r['combo_pct']}% · 퍼펙트 +{r['pc']} · 방해줄 상한 {r['max_garbage']}")
+            f"B2B +{r['b2b']} · 콤보 {r['combo_pct']}% · 퍼펙트 +{r['pc']} · 방해줄 상한 {r['max_garbage']} · "
+            f"뿌요 기준 {r.get('puyo_div', 70)}점 · 테→뿌 ×{r.get('t2p', 6)} · 뿌→테 ÷{r.get('p2t', 6)} · 뿌요낙하 {r.get('puyo_max_drop', 30)}")
 
 
 def sanitize_rules(data):
@@ -658,9 +667,29 @@ def sanitize_rules(data):
     att = data.get("attack")
     if isinstance(att, list) and len(att) == 4:
         out["attack"] = [num(a, RULE_LIMITS["attack"], d) for a, d in zip(att, out["attack"])]
-    for k in ("tspin_mult", "b2b", "combo_pct", "pc", "max_garbage"):
+    for k in ("tspin_mult", "b2b", "combo_pct", "pc", "max_garbage",
+              "puyo_div", "t2p", "p2t", "puyo_max_drop"):
         out[k] = num(data.get(k), RULE_LIMITS[k], out[k])
     return out
+
+
+def convert_attack(amount, src_kind, dst_kind, rules=None, carry=0):
+    """종류 간 공격 변환 순수 함수.
+    반환: (변환된 공격량, 새 carry)"""
+    n = max(0, int(amount))
+    c = max(0, int(carry))
+    if n <= 0:
+        return 0, c
+    sk = src_kind if src_kind in ("t", "p") else "t"
+    dk = dst_kind if dst_kind in ("t", "p") else "t"
+    if sk == dk:
+        return n, c
+    r = sanitize_rules(rules) if rules is not None else DEFAULT_RULES
+    if sk == "t" and dk == "p":
+        return n * int(r["t2p"]), c
+    p2t = max(1, int(r["p2t"]))
+    total = n + c
+    return total // p2t, total % p2t
 
 
 def new_stats():
@@ -2289,6 +2318,288 @@ class ScrollFrame(tk.Frame):
 # ==========================================================
 # 13. 메인 게임 (UI / 타이머 / 입력)
 # ==========================================================
+
+# ==========================================================
+# 유틸: Windows 작업표시줄 깜빡임 (대전 시작 알림)
+# ==========================================================
+def flash_window(root):
+    """창이 비활성일 때 Windows 작업표시줄을 깜빡여 대전 시작을 알림 (비-Windows는 무시)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        class FLASHWINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", ctypes.c_uint),
+                ("hwnd", ctypes.c_void_p),
+                ("dwFlags", ctypes.c_uint),
+                ("uCount", ctypes.c_uint),
+                ("dwTimeout", ctypes.c_uint),
+            ]
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+        info = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x00000003 | 0x0000000C, 5, 0)
+        ctypes.windll.user32.FlashWindowEx(ctypes.byref(info))
+    except Exception:
+        pass
+
+
+# ==========================================================
+# AI 대전: TetrisAI (순수 Python 휴리스틱) + AIVersusController
+# ==========================================================
+TETRIS_AI_LEVELS = {
+    "초급": {"step_ms": 480, "noise": 3.5},
+    "중급": {"step_ms": 270, "noise": 1.2},
+    "상급": {"step_ms": 145, "noise": 0.25},
+    "마스터": {"step_ms": 75, "noise": 0.0},
+}
+
+
+class TetrisAI:
+    """현재 테트로미노의 모든 회전(4)×가로 위치 착지를 평가해 최적 수를 선택."""
+
+    def __init__(self, level="중급"):
+        self.level = level if level in TETRIS_AI_LEVELS else "중급"
+        self.cfg = TETRIS_AI_LEVELS[self.level]
+        self.rng = random.Random()
+
+    @staticmethod
+    def _eval_board(board, cleared):
+        heights = []
+        holes = 0
+        for x in range(WIDTH):
+            top = HEIGHT
+            seen = False
+            for y in range(HEIGHT):
+                if board[y][x]:
+                    if not seen:
+                        top = y
+                        seen = True
+                elif seen:
+                    holes += 1
+            heights.append(HEIGHT - top)
+        agg_h = sum(heights)
+        bump = sum(abs(heights[i] - heights[i + 1]) for i in range(WIDTH - 1))
+        clear_bonus = (0.0, 0.76, 1.8, 3.2, 5.5)[min(4, cleared)]
+        return clear_bonus - agg_h * 0.51 - holes * 0.82 - bump * 0.18
+
+    def choose_placement(self, core):
+        """(target_rot, target_x) 반환."""
+        if not core.active or core.game_over:
+            return core.rot, core.x
+        best = None
+        best_sc = -1e18
+        noise = self.cfg["noise"]
+        base_shape = [row[:] for row in SHAPES[core.piece_index]]
+        for r in range(4):
+            sh = [row[:] for row in base_shape]
+            for _ in range(r):
+                sh = [list(rr) for rr in zip(*sh[::-1])]
+            for x in range(-2, WIDTH + 2):
+                if core.collides(x, core.y, sh):
+                    continue
+                y = core.y
+                while not core.collides(x, y + 1, sh):
+                    y += 1
+                nb = [row[:] for row in core.board]
+                out_top = False
+                for sy, row in enumerate(sh):
+                    for sx, v in enumerate(row):
+                        if v:
+                            ny, nx = y + sy, x + sx
+                            if ny < 0:
+                                out_top = True
+                            elif 0 <= ny < HEIGHT and 0 <= nx < WIDTH:
+                                nb[ny][nx] = v
+                if out_top:
+                    continue
+                rem = [row for row in nb if not all(row)]
+                cleared = HEIGHT - len(rem)
+                nb = [[0] * WIDTH for _ in range(cleared)] + rem
+                sc = self._eval_board(nb, cleared)
+                if noise > 0:
+                    sc += self.rng.uniform(-noise, noise)
+                if sc > best_sc:
+                    best_sc = sc
+                    best = (r, x)
+        return best if best is not None else (core.rot, core.x)
+
+
+class AIVersusController:
+    """로컬 AI 대전 컨트롤러 (테트리스/뿌요 모든 4가지 조합 + 4단계 난이도 지원)."""
+
+    def __init__(self, app):
+        self.app = app
+        self.active = False
+        self.last_match = False
+        self.my_kind = "t"
+        self.ai_kind = "t"
+        self.ai_level = "중급"
+        self.ai_core = None
+        self.ai_bot = None
+        self.ai_job = None
+        self.attack_carry_ai = 0
+
+    def cleanup(self):
+        self.active = False
+        if self.ai_job is not None:
+            try:
+                self.app.root.after_cancel(self.ai_job)
+            except Exception:
+                pass
+            self.ai_job = None
+
+    def open_setup(self):
+        self.app.open_page("ai_setup", self.build_setup)
+
+    def build_setup(self, page):
+        th = self.app.th
+        body = self.app.page_header(page, "🤖 AI 대전 설정")
+        self.app.lbl(body, "내 게임, AI 게임, 난이도를 고른 뒤 시작하세요.", 10,
+                     fg=th["C_CYAN"], anchor="w").pack(fill="x", pady=(0, 8))
+
+        refs = {}
+        def row_choices(title, cur_val, choices, on_pick):
+            self.app.section(body, title)
+            f = tk.Frame(body, bg=th["C_PANEL"])
+            f.pack(fill="x", pady=2)
+            btns = {}
+            for val, label in choices:
+                b = self.app.make_button(f, label, lambda v=val: on_pick(v), width=14,
+                                         font=self.app.F(10, True), pady=5)
+                b.pack(side="left", padx=3)
+                btns[val] = b
+            refs[title] = (btns, cur_val)
+            return btns
+
+        def paint_sel():
+            for title, cur in (("내 게임", self.my_kind), ("AI 게임", self.ai_kind), ("AI 난이도", self.ai_level)):
+                btns, _ = refs[title]
+                for v, b in btns.items():
+                    b.config(bg=th["C_CYAN"] if v == cur else th["C_BTN"],
+                             fg=th["C_BG"] if v == cur else th["C_CYAN"])
+
+        game_opts = [("t", "🧱 테트리스")] + ([("p", "🟢 뿌요뿌요")] if PUYO_OK else [])
+        row_choices("내 게임", self.my_kind, game_opts, lambda v: (setattr(self, "my_kind", v), paint_sel()))
+        row_choices("AI 게임", self.ai_kind, game_opts, lambda v: (setattr(self, "ai_kind", v), paint_sel()))
+        row_choices("AI 난이도", self.ai_level, [(lv, lv) for lv in ("초급", "중급", "상급", "마스터")],
+                    lambda v: (setattr(self, "ai_level", v), paint_sel()))
+        paint_sel()
+
+        self.app.make_button(body, "▶ AI 대전 시작", self.start_ai_match, width=22,
+                             font=self.app.F(12, True), pady=8).pack(pady=(18, 6))
+
+    def start_ai_match(self):
+        self.cleanup()
+        seed = random.getrandbits(32)
+        self.active = True
+        self.last_match = True
+        self.attack_carry_ai = 0
+        if self.ai_kind == "p" and PUYO_OK and PuyoCore is not None:
+            self.ai_core = PuyoCore(seed=seed, puyo_div=DEFAULT_RULES["puyo_div"],
+                                    puyo_max_drop=DEFAULT_RULES["puyo_max_drop"])
+            self.ai_bot = PuyoAI(self.ai_level)
+        else:
+            self.ai_kind = "t"
+            self.ai_core = GameCore(seed=seed, level_mode=False, rules=DEFAULT_RULES)
+            self.ai_bot = TetrisAI(self.ai_level)
+
+        ai_name = f"AI({self.ai_level})"
+        mc = self.app.multi
+        mc.begin_multiplayer(
+            seed, [self.app.net.nickname, ai_name],
+            rules=DEFAULT_RULES, limits={},
+            kinds={self.app.net.nickname: self.my_kind, ai_name: self.ai_kind},
+        )
+        mc.spec_target = ai_name
+        self._push_ai_board()
+        step_ms = self.ai_bot.cfg["step_ms"]
+        self.ai_job = self.app.root.after(step_ms + 800, self._ai_step)
+
+    def _ai_snapshot(self):
+        if self.ai_kind == "p":
+            return self.ai_core.board_snapshot()
+        c = self.ai_core
+        b = "".join(str(v) for row in c.board for v in row)
+        return (b, c.piece_index if c.active else -1, c.rot, c.x, c.y, c.score, c.lines, c.incoming, "t")
+
+    def _push_ai_board(self):
+        if not self.active or self.ai_core is None:
+            return
+        ai_name = f"AI({self.ai_level})"
+        snap = self._ai_snapshot()
+        ev = dict(zip(("b", "pi", "r", "x", "y", "sc", "ln", "inc", "k"), snap))
+        ev["type"] = "BOARD"
+        ev["id"] = ai_name
+        self.app.multi.on_net_event(ev)
+
+    def receive_player_attack(self, amount):
+        if not self.active or self.ai_core is None or amount <= 0:
+            return
+        conv, self.attack_carry_ai = convert_attack(
+            amount, self.my_kind, self.ai_kind, DEFAULT_RULES, self.attack_carry_ai
+        )
+        if conv > 0:
+            if self.ai_kind == "p":
+                self.ai_core.add_incoming(conv)
+            else:
+                self.ai_core.incoming = min(HEIGHT, self.ai_core.incoming + conv)
+            self._push_ai_board()
+
+    def on_player_dead(self):
+        if not self.active:
+            return
+        ai_name = f"AI({self.ai_level})"
+        self.cleanup()
+        self.app.multi.on_net_event({"type": "RESULT", "winner": ai_name, "ranking": [ai_name, self.app.net.nickname]})
+
+    def _ai_step(self):
+        self.ai_job = None
+        if not self.active or self.ai_core is None or not self.app.multi.net_in_match:
+            return
+        ai_name = f"AI({self.ai_level})"
+        atk = 0
+        if self.ai_kind == "p":
+            tx, td = self.ai_bot.choose_placement(self.ai_core)
+            if self.ai_core._pair_fits(tx, PUYO_DEAD_ROW, td):
+                self.ai_core.px, self.ai_core.py, self.ai_core.pdir = tx, PUYO_DEAD_ROW, td
+            while self.ai_core.gravity_step():
+                pass
+            self.ai_core.lock_pair()
+            while True:
+                gr = self.ai_core.find_groups()
+                if not gr:
+                    break
+                r = self.ai_core.clear_groups(gr)
+                if r:
+                    atk += r.get("attack", 0)
+                self.ai_core.apply_gravity()
+            fin = self.ai_core.finish_chain_cycle()
+            atk += fin.get("ac_attack", 0)
+        else:
+            tr, tx = self.ai_bot.choose_placement(self.ai_core)
+            for _ in range((tr - self.ai_core.rot) % 4):
+                self.ai_core.rotate(1)
+            step_x = 1 if tx > self.ai_core.x else -1
+            while self.ai_core.x != tx:
+                if not self.ai_core.move(step_x, 0):
+                    break
+            info = self.ai_core.hard_drop()
+            out = self.ai_core.resolve() if (info and info.get("rows")) else (info.get("outcome") if info else None)
+            if out and out.get("attack", 0) > 0:
+                atk += int(out["attack"])
+
+        self._push_ai_board()
+        if atk > 0:
+            self.app.multi.on_net_event({"type": "ATTACK", "from": ai_name, "lines": atk})
+        if self.ai_core.game_over:
+            self.cleanup()
+            self.app.multi.on_net_event({"type": "RESULT", "winner": self.app.net.nickname,
+                                         "ranking": [self.app.net.nickname, ai_name]})
+            return
+        if self.active and self.app.multi.net_in_match:
+            self.ai_job = self.app.root.after(self.ai_bot.cfg["step_ms"], self._ai_step)
+
+
 # ==========================================================
 # 컨트롤러: MenuPages (화면 빌더 모음)
 # ==========================================================
@@ -2352,6 +2663,7 @@ class MenuPages:
             ("뿌요뿌요 (싱글)" if PUYO_OK else "뿌요뿌요 (모듈 없음)",
              lambda: self.app.open_page("puyo", self.build_puyo)),
             ("기록 및 통계", lambda: self.app.open_page("stats", self.build_stats, "classic")),
+            ("🤖 AI 대전 (테트리스/뿌요)", self.app.ai_vs.open_setup),
             ("멀티플레이 (로컬/온라인)" if NET_OK else "멀티플레이 (통신 모듈 없음)", self.app.open_lobby),
             ("리플레이", lambda: self.app.open_page("replays", self.build_replays)),
             ("업적", lambda: self.app.open_page("achievements", self.build_achievements)),
@@ -3211,6 +3523,13 @@ class MultiplayerController:
         self.spec_draw_job = None
         self.last_join = None           # 마지막으로 접속한 방 ("ip"/"online", 값)
         self._rank_shown = False
+        self.match_kinds = {}           # 이번 대전 {닉네임: "t" | "p"}
+        self.my_kind = "t"              # 대기실/현재 대전 내 게임 종류 ("t" | "p")
+        self.attack_carry = 0           # 뿌요→테트리스 공격 변환 이월
+        self.puyo_view = None           # 활성 PuyoVersusView 참조
+        self.puyo_last_score = 0
+        self.puyo_last_chain = 0
+        self.chat_log = []              # [(nick, text, emote), ...] 최근 40줄
 
     def cleanup(self):
         for attr in ("net_job", "board_job", "spec_draw_job"):
@@ -3224,8 +3543,13 @@ class MultiplayerController:
 
     def in_match(self):
         """내가 대전 중인가 (살아 있는 참가자이거나, 관전 중)"""
-        return (self.app.mode == "multi" and self.net_in_match and self.app.core is not None
-                and (self.spectator or not self.app.game_over))
+        if not (self.app.mode == "multi" and self.net_in_match):
+            return False
+        if self.spectator:
+            return True
+        if self.my_kind == "p" and self.puyo_view is not None and self.puyo_view.alive:
+            return not self.app.game_over
+        return self.app.core is not None and not self.app.game_over
 
     def spec_active(self):
         """관전 화면(격자/크게 보기)을 보여줘야 하나: 관전자이거나 탈락한 참가자"""
@@ -3263,8 +3587,11 @@ class MultiplayerController:
         elif k == "STATUS":
             txt = ev.get("text", "")
             self.set_net_status(txt)
-            if self.app.screen == "game" and self.app.mode == "multi" and txt:
-                self.app.status.config(text=txt)
+            if self.app.mode == "multi" and txt:
+                if self.app.screen == "game":
+                    self.app.status.config(text=txt)
+                elif self.puyo_view is not None and self.puyo_view.alive:
+                    self.puyo_view.set_status(txt)
         elif k == "CONNECTED":
             if self.app.screen == "lobby":
                 self.app.open_page("waiting", self.build_waiting)
@@ -3289,21 +3616,35 @@ class MultiplayerController:
             self.room_rules_set = True
             if self.app.screen == "waiting":
                 self.refresh_waiting()
+        elif k == "CHAT":
+            self.on_chat_event(ev)
         elif k == "START":
+            flash_window(self.app.root)
+            self.app.play("levelup")
             ids = ev.get("players", [])
+            kinds = ev.get("kinds") if isinstance(ev.get("kinds"), dict) else {}
             if me in ids:
-                self.begin_multiplayer(ev["seed"], ids, ev.get("rules"), ev.get("limits"))
+                self.begin_multiplayer(ev["seed"], ids, ev.get("rules"), ev.get("limits"), kinds=kinds)
             else:                                   # 관전자(방장 포함)는 구경만
-                self.begin_spectating(ids, [])
+                self.begin_spectating(ids, [], kinds=kinds)
         elif k == "SPEC_START":                     # 대전 도중에 관전자로 입장
-            self.begin_spectating(ev.get("players", []), ev.get("dead", []))
+            kinds = ev.get("kinds") if isinstance(ev.get("kinds"), dict) else {}
+            self.begin_spectating(ev.get("players", []), ev.get("dead", []), kinds=kinds)
         elif k == "ATTACK":
             if self.in_match() and not self.spectator:
-                n = int(ev.get("lines", 0))
-                self.app.core.incoming = min(HEIGHT, self.app.core.incoming + n)
-                self.last_attacker = ev.get("from")
-                self.app.status.config(text=f"⚠️ {self.last_attacker} 에게 {n}줄 공격 받음!")
-                self.app.draw()
+                raw_n = int(ev.get("lines", 0))
+                sender = ev.get("from")
+                src_k = self.match_kinds.get(sender, "t")
+                dst_k = self.my_kind
+                conv, self.attack_carry = convert_attack(raw_n, src_k, dst_k, self.match_rules, self.attack_carry)
+                self.last_attacker = sender
+                if conv > 0:
+                    if dst_k == "p" and self.puyo_view is not None and self.puyo_view.alive:
+                        self.puyo_view.receive_attack(sender, conv)
+                    elif dst_k == "t" and self.app.core is not None:
+                        self.app.core.incoming = min(HEIGHT, self.app.core.incoming + conv)
+                        self.app.status.config(text=f"⚠️ {self.last_attacker} 에게 {conv}줄 공격 받음!")
+                        self.app.draw()
         elif k == "ELIMINATED":
             pid = ev.get("id")
             self.dead_ids.add(pid)
@@ -3333,7 +3674,10 @@ class MultiplayerController:
                         self.request_spec_draw()
                     elif nick == self.spec_target:
                         self.spec_data = d
-                        self.draw_spec()
+                        if self.puyo_view is not None and self.puyo_view.alive and self.app.screen == "puyo_versus":
+                            self.puyo_view.refresh_opponent()
+                        else:
+                            self.draw_spec()
         elif k == "HOST_CHANGED":
             host_nick = ev.get("host", "")
             is_me = bool(ev.get("is_me"))
@@ -3361,8 +3705,11 @@ class MultiplayerController:
         elif k == "RECONNECTED":
             msg = "✅ 재접속에 성공했어요!"
             self.set_net_status(msg)
-            if self.app.screen == "game" and self.app.mode == "multi":
-                self.app.status.config(text=msg)
+            if self.app.mode == "multi":
+                if self.app.screen == "game":
+                    self.app.status.config(text=msg)
+                elif self.puyo_view is not None and self.puyo_view.alive:
+                    self.puyo_view.set_status(msg)
                 if not self.spectator and not self.app.game_over:
                     self.send_board_now()
                 self.update_watch()
@@ -3404,6 +3751,12 @@ class MultiplayerController:
                 self.spectator = False
                 self.open_lobby("방이 닫혔거나 연결이 끊어졌어요.")
                 return
+            if self.my_kind == "p" and self.puyo_view is not None and self.puyo_view.alive:
+                self.app.game_over = True
+                self.puyo_view.stop_for_result("연결이 끊어졌어요. 대전이 종료됐어요.")
+                self.puyo_view = None
+                self.open_lobby("방이 닫혔거나 연결이 끊어졌어요.")
+                return
             if not self.app.game_over:
                 self.app.end_game()
             self.app.status.config(text="연결이 끊어졌어요. 대전이 종료됐어요.")
@@ -3420,6 +3773,7 @@ class MultiplayerController:
                 "같은 폴더에 tetris_net.py 를 두고 다시 실행해 주세요."
             )
             return
+        self.chat_log = []
         self.app.net.flush()
         self.app.open_page("lobby", self.build_lobby)
         self.start_net_poll()
@@ -3474,8 +3828,11 @@ class MultiplayerController:
         self.app.section(body, "방 만들기 (방장, 같은 와이파이)")
         row = tk.Frame(body, bg=th["C_PANEL"])
         row.pack(fill="x")
-        refs["rname"] = self.make_entry(row, f"{self.app.net.nickname}의 방", 22)
-        refs["rname"].pack(side="left", padx=(0, 6))
+        refs["rname"] = self.make_entry(row, f"{self.app.net.nickname}의 방", 14)
+        refs["rname"].pack(side="left", padx=(0, 4))
+        self.app.lbl(row, "🔒비번:", 9).pack(side="left")
+        refs["pw"] = self.make_entry(row, "", 8)
+        refs["pw"].pack(side="left", padx=(2, 6))
         self.app.make_button(row, "방 만들기", self.make_room, width=10, font=self.app.F(9, True)).pack(side="left")
 
         self.app.section(body, "방 찾기")
@@ -3491,6 +3848,7 @@ class MultiplayerController:
                          font=self.app.F(9, True)).pack(side="right", padx=2)
         self.app.make_button(bar, "방 접속", self.join_selected, width=8,
                          font=self.app.F(9, True)).pack(side="right", padx=2)
+        self.build_chat_panel(body, refs)
         refs["status"] = self.app.lbl(body, "", 9, fg=th["C_PINK"], anchor="w")
         refs["status"].pack(side="bottom", fill="x")
         frame = tk.Frame(body, bg=th["C_PANEL"])
@@ -3544,14 +3902,16 @@ class MultiplayerController:
         for r in rooms:
             state = " [진행 중]" if r.get("playing") else ""
             sp = f", 👁{r['specs']}" if r.get("specs") else ""
-            lb.insert("end", f"  {r.get('room', '?')}   ({r.get('count', 1)}/{r.get('max', MAX_PLAYERS)}명{sp})   {r.get('ip', '')}   v{r.get('ver', '?')}{state}")
+            lk = "🔒 " if r.get("locked") else ""
+            lb.insert("end", f"  {lk}{r.get('room', '?')}   ({r.get('count', 1)}/{r.get('max', MAX_PLAYERS)}명{sp})   {r.get('ip', '')}   v{r.get('ver', '?')}{state}")
 
     def make_room(self):
         nick = self.read_nickname()
         if not nick:
             return
         name = self.lobby_refs["rname"].get().strip()[:30] or f"{nick}의 방"
-        ok, msg = self.app.net.start_host(name)
+        pw = self.lobby_refs["pw"].get().strip()[:24] if "pw" in self.lobby_refs else ""
+        ok, msg = self.app.net.start_host(name, password=pw)
         if not ok:
             self.set_net_status(msg)
             return
@@ -3562,7 +3922,8 @@ class MultiplayerController:
         if not nick:
             return
         name = self.lobby_refs["rname"].get().strip()[:30] or f"{nick}의 방"
-        ok, msg = self.app.net.start_online_host(name)
+        pw = self.lobby_refs["pw"].get().strip()[:24] if "pw" in self.lobby_refs else ""
+        ok, msg = self.app.net.start_online_host(name, password=pw)
         if not ok:
             self.set_net_status(msg)
             return
@@ -3581,7 +3942,8 @@ class MultiplayerController:
         self.room_rules_set = False
         self.last_join = ("online", code)
         self.set_net_status(f"방 {code.upper()} " + ("관전으로 " if spectator else "") + "접속 중...")
-        self.app.net.connect_online(code, spectator)
+        pw = self.lobby_refs["pw"].get().strip()[:24] if "pw" in self.lobby_refs else ""
+        self.app.net.connect_online(code, spectator, password=pw)
 
     def join_selected(self, spectator=False):
         lb = self.lobby_refs.get("rooms")
@@ -3609,7 +3971,8 @@ class MultiplayerController:
         self.room_rules_set = False
         self.last_join = ("ip", ip)
         self.set_net_status(f"{ip} 에 " + ("관전으로 " if spectator else "") + "접속 중...")
-        self.app.net.connect(ip, spectator)
+        pw = self.lobby_refs["pw"].get().strip()[:24] if "pw" in self.lobby_refs else ""
+        self.app.net.connect(ip, spectator, password=pw)
 
     def join_again(self, last, spectator):
         """입장 실패 후 같은 방에 다시 접속 (대전 중 → 관전으로)"""
@@ -3622,7 +3985,8 @@ class MultiplayerController:
     def build_waiting(self, page):
         th = self.app.th
         host = self.app.net.is_host
-        title = f"대기실 - {self.app.net.room_name}" if self.app.net.room_name else "대기실"
+        lk = "🔒 " if self.app.net.room_pw_hash else ""
+        title = f"대기실 - {lk}{self.app.net.room_name}" if self.app.net.room_name else "대기실"
         body = self.app.page_header(page, title, back=self.leave_waiting, back_text="← 나가기")
         refs = {}
         self.lobby_refs = refs
@@ -3655,6 +4019,13 @@ class MultiplayerController:
         refs["role"] = self.app.make_button(bar, "👁 관전으로 전환", self.toggle_role, width=16,
                                         font=self.app.F(10, True), pady=5)
         refs["role"].pack(side="left", padx=3)
+        if PUYO_OK:
+            refs["kind"] = self.app.make_button(bar, "🧱 내 게임: 테트리스", self.toggle_my_kind, width=18,
+                                                font=self.app.F(10, True), pady=5)
+            refs["kind"].pack(side="left", padx=3)
+        if self.app.net.online and self.app.net.code:
+            self.app.make_button(bar, "📋 코드 복사", self.copy_room_code, width=12,
+                                 font=self.app.F(9, True), pady=5).pack(side="left", padx=3)
         if host and self.app.net.online:
             refs["transfer"] = self.app.make_button(bar, "👑 방장 넘기기", self.transfer_host, width=14,
                                                 font=self.app.F(10, True), pady=5)
@@ -3692,13 +4063,17 @@ class MultiplayerController:
             off = "  ⚠ 재접속 중" if p.get("offline") else ""
             lim = limits.get(p.get("id"), {})
             tags = ("   🚫 " + ", ".join(lb_ for k, lb_ in LIMIT_KEYS if lim.get(k))) if lim else ""
+            gk = p.get("kind", "t")
+            ktag = " [🟢뿌요]" if gk == "p" else " [🧱테트리스]"
+            if p.get("id") == self.app.net.nickname and gk in ("t", "p"):
+                self.my_kind = gk
             if p.get("is_host"):
-                role = " (관전)" if p.get("spec") else ""
+                role = " (관전)" if p.get("spec") else ktag
                 lb.insert("end", f"  👑 {p['id']}  - 방장{role}{me}{off}{tags}")
             elif p.get("spec"):
                 lb.insert("end", f"  👁 {p['id']}  - 관전{me}{off}")
             else:
-                lb.insert("end", f"  {'✅' if p.get('ready') else '⏳'} {p['id']}  - "
+                lb.insert("end", f"  {'✅' if p.get('ready') else '⏳'} {p['id']}{ktag}  - "
                                  f"{'준비 완료' if p.get('ready') else '대기 중'}{me}{off}{tags}")
         sel = refs.get("sel_nick")
         if sel in refs["plist_ids"]:
@@ -3721,6 +4096,8 @@ class MultiplayerController:
         my_spec = bool(mine and mine.get("spec"))
         if refs.get("role") is not None:
             refs["role"].config(text="🎮 참가자로 전환" if my_spec else "👁 관전으로 전환")
+        if refs.get("kind") is not None:
+            refs["kind"].config(text="🟢 내 게임: 뿌요" if self.my_kind == "p" else "🧱 내 게임: 테트리스")
         self.update_transfer_button()
         if not self.app.net.is_host:
             ready = bool(mine and mine.get("ready"))
@@ -3732,6 +4109,89 @@ class MultiplayerController:
         self.app.net.toggle_ready()
         self.refresh_waiting()
 
+    QUICK_EMOTES = ("👍", "🔥", "😱", "😂", "👏")
+
+    def copy_room_code(self):
+        code = self.app.net.code
+        if not code:
+            return
+        try:
+            self.app.root.clipboard_clear()
+            self.app.root.clipboard_append(code)
+            self.set_net_status(f"방 코드 {code} 을(를) 클립보드에 복사했어요!")
+        except Exception:
+            self.set_net_status(f"방 코드: {code}")
+
+    def build_chat_panel(self, parent, refs):
+        th = self.app.th
+        cbox = tk.Frame(parent, bg=th["C_PANEL"], highlightthickness=1, highlightbackground=th["C_GRID"])
+        cbox.pack(side="bottom", fill="x", pady=(4, 2))
+        clb = tk.Listbox(cbox, height=3, bg=th["C_BG"], fg=th["C_TEXT"],
+                         font=self.app.F(8), relief="flat", bd=0, highlightthickness=0)
+        clb.pack(fill="x", padx=4, pady=(3, 2))
+        refs["chat_list"] = clb
+        for nick, txt, _ in self.chat_log[-20:]:
+            clb.insert("end", f"  {nick}: {txt}")
+        if self.chat_log:
+            clb.see("end")
+        crow = tk.Frame(cbox, bg=th["C_PANEL"])
+        crow.pack(fill="x", padx=4, pady=(0, 3))
+        ent = self.make_entry(crow, "", 24)
+        ent.pack(side="left", padx=(0, 4))
+        ent.bind("<Return>", lambda _e: self.send_chat_input())
+        refs["chat_in"] = ent
+        self.app.make_button(crow, "전송", self.send_chat_input, width=6,
+                             font=self.app.F(8, True), pady=2).pack(side="left", padx=3)
+        for em in self.QUICK_EMOTES:
+            self.app.make_button(crow, em, lambda e=em: self.send_emote(e), width=3,
+                                 font=self.app.F(9), pady=1).pack(side="left", padx=1)
+
+    def send_chat_input(self):
+        ent = self.lobby_refs.get("chat_in")
+        if ent is None:
+            return
+        txt = ent.get().strip()[:120]
+        if not txt:
+            return
+        ent.delete(0, "end")
+        self.app.net.send_chat(txt, emote=False)
+
+    def send_emote(self, em):
+        self.app.net.send_chat(em, emote=True)
+
+    def on_chat_event(self, ev):
+        nick = str(ev.get("id", "?"))[:20]
+        txt = str(ev.get("text", ""))[:120]
+        em = bool(ev.get("emote"))
+        if not txt:
+            return
+        self.chat_log.append((nick, txt, em))
+        if len(self.chat_log) > 40:
+            self.chat_log = self.chat_log[-40:]
+        clb = self.lobby_refs.get("chat_list")
+        if clb is not None and self.app.screen == "waiting":
+            try:
+                clb.insert("end", f"  {nick}: {txt}")
+                clb.see("end")
+            except Exception:
+                pass
+        elif self.app.screen == "game" and self.spec_active():
+            self.app.status.config(text=f"💬 {nick}: {txt}")
+
+    def toggle_my_kind(self):
+        if not PUYO_OK:
+            self.set_net_status("puyo.py 모듈이 없어 뿌요 모드를 선택할 수 없어요.")
+            return
+        nxt = "p" if self.my_kind == "t" else "t"
+        ok, msg = self.app.net.set_my_kind(nxt)
+        if not ok:
+            if msg:
+                self.set_net_status(msg)
+            return
+        self.my_kind = nxt
+        self.refresh_waiting()
+        self.set_net_status("내 게임: 뿌요뿌요" if nxt == "p" else "내 게임: 테트리스")
+
     def toggle_role(self):
         """대기실: 참가자 <-> 관전자 전환 (방장도 가능, 방장 권한은 그대로)"""
         ok, msg = self.app.net.toggle_role()
@@ -3741,7 +4201,8 @@ class MultiplayerController:
 
     RULE_FIELDS = [("싱글", "a1"), ("더블", "a2"), ("트리플", "a3"), ("테트리스", "a4"),
                    ("T-스핀 ×줄", "tspin_mult"), ("B2B +", "b2b"), ("콤보 %", "combo_pct"),
-                   ("퍼펙트 +", "pc"), ("방해줄 상한", "max_garbage")]
+                   ("퍼펙트 +", "pc"), ("방해줄 상한", "max_garbage"),
+                   ("뿌요기준점", "puyo_div"), ("테→뿌 ×", "t2p"), ("뿌→테 ÷", "p2t"), ("뿌요낙하상한", "puyo_max_drop")]
 
     def build_rules_panel(self, parent, refs):
         """방장 전용 공격 규칙 설정 (프리셋 + 직접 입력)"""
@@ -3784,7 +4245,8 @@ class MultiplayerController:
             return
         vals = {"a1": self.rules["attack"][0], "a2": self.rules["attack"][1],
                 "a3": self.rules["attack"][2], "a4": self.rules["attack"][3]}
-        for k in ("tspin_mult", "b2b", "combo_pct", "pc", "max_garbage"):
+        for k in ("tspin_mult", "b2b", "combo_pct", "pc", "max_garbage",
+                  "puyo_div", "t2p", "p2t", "puyo_max_drop"):
             vals[k] = self.rules[k]
         for k, e in ents.items():
             e.delete(0, "end")
@@ -3908,7 +4370,8 @@ class MultiplayerController:
         self.rules = sanitize_rules({
             "attack": [v["a1"], v["a2"], v["a3"], v["a4"]], "tspin_mult": v["tspin_mult"],
             "b2b": v["b2b"], "combo_pct": v["combo_pct"], "pc": v["pc"],
-            "max_garbage": v["max_garbage"]})
+            "max_garbage": v["max_garbage"], "puyo_div": v["puyo_div"],
+            "t2p": v["t2p"], "p2t": v["p2t"], "puyo_max_drop": v["puyo_max_drop"]})
         self.app.save_settings()
         self.push_rules_info()
         self.fill_rule_entries()                 # 범위를 벗어난 값은 보정돼서 표시됨
@@ -3927,14 +4390,22 @@ class MultiplayerController:
 
     def leave_waiting(self):
         self.room_rules_set = False
+        self.chat_log = []
         self.app.net.leave()
         self.open_lobby()
 
-    def begin_multiplayer(self, seed, ids, rules=None, limits=None):
+    def begin_multiplayer(self, seed, ids, rules=None, limits=None, kinds=None):
         """모두가 같은 시드 + 같은 공격 규칙으로 동시에 시작 (공정함)"""
         self.match_rules = sanitize_rules(rules)
         self.match_limits = sanitize_limits(limits).get(self.app.net.nickname, {})
         self.match_ids = list(ids)
+        self.match_kinds = {n: (kinds.get(n) if isinstance(kinds, dict) and kinds.get(n) in ("t", "p") else "t")
+                            for n in ids}
+        self.my_kind = self.match_kinds.get(self.app.net.nickname, "t")
+        self.attack_carry = 0
+        self.puyo_view = None
+        self.puyo_last_score = 0
+        self.puyo_last_chain = 0
         self.dead_ids = set()
         self.alive_now = len(ids)
         self.target_mode = "RANDOM"
@@ -3949,7 +4420,19 @@ class MultiplayerController:
         self.elim_rank = {}
         self.spec_view = "grid"
         self.spec_page = 0
+        self._rank_shown = None
+        if not self.app.ai_vs.active:
+            self.app.ai_vs.last_match = False
         self.app.mode = "multi"
+        self.app.game_over = False
+        if self.my_kind == "p" and PUYO_OK and PuyoVersusView is not None:
+            self.app.open_page("puyo_versus", self.build_puyo_versus, seed)
+            self.spec_pick_best()
+            self.send_board_now()
+            if self.board_job is not None:
+                self.app.root.after_cancel(self.board_job)
+            self.board_job = self.app.root.after(200, self.board_loop)
+            return
         self.app.goto_game()
         self.app.restart(seed=seed)
         self.app.update_mode_widgets()
@@ -3959,6 +4442,99 @@ class MultiplayerController:
         if self.board_job is not None:
             self.app.root.after_cancel(self.board_job)
         self.board_job = self.app.root.after(200, self.board_loop)
+
+    def build_puyo_versus(self, page, seed):
+        view = PuyoVersusView(self.app, page, seed=seed, rules=self.match_rules)
+        self.puyo_view = view
+        self.app.page_closer = view.close
+        self.app.page_key = view.on_key
+
+    def send_puyo_attack(self, count):
+        if not (self.in_match() and not self.spectator and count > 0):
+            return
+        if self.app.ai_vs.active:
+            self.app.ai_vs.receive_player_attack(int(count))
+            return
+        target = self.resolve_target()
+        self.app.net.send_attack(target, int(count))
+
+    def on_puyo_dead(self):
+        """뿌요 참가자 탈락: 네트워크 보고 후 관전(격자) 화면으로 전환"""
+        if self.app.game_over:
+            return
+        if self.puyo_view is not None:
+            self.puyo_last_score = self.puyo_view.core.score
+            self.puyo_last_chain = self.puyo_view.core.max_chain
+        self.app.game_over = True
+        if self.board_job is not None:
+            try:
+                self.app.root.after_cancel(self.board_job)
+            except Exception:
+                pass
+            self.board_job = None
+        if self.app.ai_vs.active:
+            self.app.ai_vs.on_player_dead()
+            return
+        self.app.net.report_dead()
+        if self.net_in_match:
+            self.puyo_view = None
+            self.spec_view = "grid"
+            self.spec_page = 0
+            self.app.goto_game()
+            self.update_watch()
+            self.app.status.config(text="💀 탈락! 남은 플레이어를 관전 중이에요.")
+            self.app.draw()
+
+    def build_puyo_results(self, page, info):
+        th = self.app.th
+        body = self.app.page_header(page, "PUYO VERSUS RESULT", back=self.app.exit_results_to_menu)
+        win = info.get("winner") == self.app.net.nickname
+        head = "🏆 VICTORY!" if win else f"우승: {info.get('winner') or '-'}"
+        self.app.lbl(body, head, 18, True, fg=th["C_CYAN"] if win else th["C_PINK"]).pack(pady=(8, 4))
+        rank = info.get("rank")
+        rows = [
+            ("내 순위", f"{rank}위" if rank else "-"),
+            ("점수", f"{info.get('score', 0):,}"),
+            ("최대 연쇄", f"{info.get('max_chain', 0)} 연쇄"),
+        ]
+        self.app.kv_rows(body, rows)
+        ranking = info.get("ranking") or []
+        if ranking:
+            self.app.section(body, "최종 순위")
+            for i, name in enumerate(ranking[:10], 1):
+                mark = "  (나)" if name == self.app.net.nickname else ""
+                ktag = " [뿌요]" if self.match_kinds.get(name) == "p" else " [테트리스]"
+                self.app.lbl(body, f"  {i}위. {name}{ktag}{mark}", 10,
+                             fg=th["C_CYAN"] if i == 1 else th["C_TEXT"], anchor="w").pack(fill="x")
+        bar = tk.Frame(body, bg=th["C_PANEL"])
+        bar.pack(side="bottom", pady=(12, 4))
+        again_lbl = "다시 AI 대전" if (self.app.ai_vs.last_match and not self.app.net.connected) else "대기실로"
+        self.app.make_button(bar, again_lbl, self.app.play_again, width=12,
+                             font=self.app.F(10, True), pady=5).pack(side="left", padx=4)
+        self.app.make_button(bar, "메인 메뉴", self.app.exit_results_to_menu, width=12,
+                             font=self.app.F(10, True), pady=5).pack(side="left", padx=4)
+
+    def draw_puyo_opponent(self, cv, lbl_opp, btn_target):
+        if btn_target is not None:
+            t = "랜덤" if self.target_mode == "RANDOM" else ("반격" if self.target_mode == "COUNTER" else self.target_mode)
+            btn_target.config(text=f"대상: {t} (Tab)")
+        th = self.app.th
+        cv.delete("all")
+        w = max(80, int(cv["width"]))
+        h = max(160, int(cv["height"]))
+        nick = self.spec_target
+        if lbl_opp is not None:
+            lbl_opp.config(text=f"👁 {nick or '상대 화면'} (V)")
+        d = self.spec_boards.get(nick) if nick else None
+        if not d:
+            cv.create_text(w / 2, h / 2, text="대기 중...", fill=th["C_CYAN"], font=(FONT, 9, "bold"))
+            return
+        bw_c = PUYO_W if d.get("k") == "p" else WIDTH
+        bh_c = PUYO_VISIBLE_H if d.get("k") == "p" else HEIGHT
+        c2 = max(4, min(w // bw_c, h // bh_c))
+        ox = (w - bw_c * c2) // 2
+        oy = (h - bh_c * c2) // 2
+        self.paint_snapshot(cv, d, ox, oy, c2, th, dim=(nick in self.dead_ids))
 
     def alive_others(self):
         me = self.app.net.nickname
@@ -3991,8 +4567,12 @@ class MultiplayerController:
             o["msgs"].append(f"⚠️ 방해줄 {o['garbage']}줄 올라옴")
             self.app.play("garbage")
         if o["attack"] > 0 and self.net_in_match:
-            target = self.resolve_target()
-            self.app.net.send_attack(target, o["attack"])
+            if self.app.ai_vs.active:
+                self.app.ai_vs.receive_player_attack(o["attack"])
+                target = f"AI({self.app.ai_vs.ai_level})"
+            else:
+                target = self.resolve_target()
+                self.app.net.send_attack(target, o["attack"])
             o["msgs"].append(f"💥 {o['attack']}줄 공격 → {target if target != 'RANDOM' else '무작위'}")
             self.app.play("attack")
 
@@ -4001,15 +4581,27 @@ class MultiplayerController:
 
     @staticmethod
     def parse_board(ev):
-        """받은 보드 스냅샷 검증 (이상한 값이면 None)"""
+        """받은 보드 스냅샷 검증 (테트리스 k='t' / 뿌요 k='p', 이상한 값이면 None)"""
         b = ev.get("b")
-        if not (isinstance(b, str) and len(b) == WIDTH * HEIGHT
-                and all(ch in "012345678" for ch in b)):
-            return None
-        d = {"b": b}
-        for k in ("pi", "r", "x", "y", "sc", "ln", "inc"):
-            v = ev.get(k, 0)
-            d[k] = v if isinstance(v, int) and not isinstance(v, bool) else 0
+        gk = ev.get("k", "t")
+        if gk not in ("t", "p"):
+            gk = "t"
+        if gk == "p":
+            if not (isinstance(b, str) and len(b) == PUYO_W * PUYO_TOTAL_H
+                    and all(ch in "012345" for ch in b)):
+                return None
+        else:
+            if not (isinstance(b, str) and len(b) == WIDTH * HEIGHT
+                    and all(ch in "012345678" for ch in b)):
+                return None
+        d = {"b": b, "k": gk}
+        for key in ("pi", "r", "x", "y", "sc", "ln", "inc"):
+            v = ev.get(key, 0)
+            d[key] = v if isinstance(v, int) and not isinstance(v, bool) else 0
+        if gk == "p":
+            if not (d["pi"] == -1 or (11 <= d["pi"] <= 44)):
+                d["pi"] = -1
+            d["r"] = d["r"] % 4
         return d
 
     def spec_pick_best(self):
@@ -4065,41 +4657,62 @@ class MultiplayerController:
                            fill=th["C_CYAN"], font=(FONT, 10, "bold"))
             self.app.spec_info.config(text="")
             return
-        self.paint_snapshot(cv, d, 0, 0, c, th)
-        n = max(0, min(d["inc"], HEIGHT))
-        if n:
-            cv.create_rectangle(WIDTH * c - 5, (HEIGHT - n) * c, WIDTH * c - 1, HEIGHT * c,
-                                fill="#FF3B3B", outline="")
-        self.app.spec_info.config(text=f"SCORE {d['sc']:,}  |  LINES {d['ln']}")
+        if d.get("k") == "p":
+            c2 = max(4, min((WIDTH * c) // PUYO_W, (HEIGHT * c) // PUYO_VISIBLE_H))
+            ox = (WIDTH * c - PUYO_W * c2) // 2
+            oy = (HEIGHT * c - PUYO_VISIBLE_H * c2) // 2
+            cv.delete("all")
+            cv.create_rectangle(ox - 1, oy - 1, ox + PUYO_W * c2 + 1, oy + PUYO_VISIBLE_H * c2 + 1,
+                                outline=th["C_CYAN"], fill=th["C_BG"])
+            self.paint_snapshot(cv, d, ox, oy, c2, th)
+            self.app.spec_info.config(text=f"SCORE {d['sc']:,}  |  PUYO {d['ln']}  |  ⚠{d['inc']}")
+        else:
+            self.paint_snapshot(cv, d, 0, 0, c, th)
+            n = max(0, min(d["inc"], HEIGHT))
+            if n:
+                cv.create_rectangle(WIDTH * c - 5, (HEIGHT - n) * c, WIDTH * c - 1, HEIGHT * c,
+                                    fill="#FF3B3B", outline="")
+            self.app.spec_info.config(text=f"SCORE {d['sc']:,}  |  LINES {d['ln']}")
 
     def board_snapshot(self):
+        if self.my_kind == "p" and self.puyo_view is not None and self.puyo_view.alive:
+            return self.puyo_view.core.board_snapshot()
         c = self.app.core
+        if c is None:
+            return None
         b = "".join(str(v) for row in c.board for v in row)
         return (b, c.piece_index if c.active else -1, c.rot, c.x, c.y,
-                c.score, c.lines, c.incoming)
+                c.score, c.lines, c.incoming, "t")
 
     def send_board_now(self):
-        if self.app.core is not None and self.app.net.connected:
-            self.last_snap = self.board_snapshot()
-            self.app.net.send_board(self.last_snap)
+        if self.app.net.connected:
+            snap = self.board_snapshot()
+            if snap is not None:
+                self.last_snap = snap
+                self.app.net.send_board(snap)
 
     def board_loop(self):
-        """내 화면을 0.2초마다 (바뀐 경우에만) 방장에게 전송 → 방장이 나를 보는 사람에게 전달"""
+        """내 화면을 0.2초마다 (바뀐 경우에만) 전송"""
         self.board_job = None
-        if self.app.mode != "multi" or not self.app.net.connected or self.app.core is None:
+        if self.app.mode != "multi" or not self.app.net.connected:
             return
         snap = self.board_snapshot()
+        if snap is None:
+            return
         if snap != self.last_snap:
             self.last_snap = snap
             self.app.net.send_board(snap)
-        if self.net_in_match:
+        if self.net_in_match and not self.app.game_over:
             self.board_job = self.app.root.after(200, self.board_loop)
 
-    def begin_spectating(self, ids, dead):
+    def begin_spectating(self, ids, dead, kinds=None):
         """관전자로 대전 구경 시작 (대전 시작 때, 또는 진행 중인 방에 들어왔을 때)"""
         self.match_rules = sanitize_rules(None)
         self.match_limits = {}
         self.match_ids = list(ids)
+        self.match_kinds = {n: (kinds.get(n) if isinstance(kinds, dict) and kinds.get(n) in ("t", "p") else "t")
+                            for n in ids}
+        self.puyo_view = None
         self.dead_ids = set(dead)
         self.elim_rank = {n: len(ids) - i for i, n in enumerate(dead)}   # 먼저 탈락할수록 낮은 순위
         self.alive_now = len(ids) - len(dead)
@@ -4112,6 +4725,8 @@ class MultiplayerController:
         self.spec_data = None
         self.spec_boards = {}
         self.spec_view, self.spec_page = "grid", 0
+        self._rank_shown = None
+        self.app.ai_vs.last_match = False
         self.last_snap = None
         self.app.mode = "multi"
         self.app.goto_game()
@@ -4189,6 +4804,8 @@ class MultiplayerController:
             self.spec_step(-1)
         elif key in ("right", "v"):
             self.spec_step(1)
+        elif key in ("1", "2", "3", "4", "5"):
+            self.send_emote(self.QUICK_EMOTES[int(key) - 1])
         else:
             return False
         return True
@@ -4255,16 +4872,48 @@ class MultiplayerController:
             self.app.rank_lb.pack(padx=4)
             self.app.rank_btns.pack(pady=4)
             self.app.btn_target.grid_remove()
+            self.app.btn_surrender.grid_remove()
         else:
             self.app.spec_title.config(text=f"👁 {self.spec_target or '상대 화면'}")
             self.app.spec_cv.pack()
             self.app.spec_info.pack(pady=4)
             self.app.btn_spec.pack(pady=2)
             self.app.btn_target.grid()
+            self.app.btn_surrender.grid()
 
     def paint_snapshot(self, cv, d, ox, oy, c, th, fast=False, dim=False):
-        """받은 보드 스냅샷을 (ox, oy) 에 칸 크기 c 로 그림. fast=True 면 칸마다 사각형 하나만 (격자용)"""
+        """받은 보드 스냅샷을 (ox, oy) 에 칸 크기 c 로 그림 (테트리스 10x20 / 뿌요 6x12)."""
         bg = th["C_BG"]
+        if d.get("k") == "p":
+            vis = d["b"][PUYO_W:]
+            for i, ch in enumerate(vis):
+                v = int(ch)
+                if not v:
+                    continue
+                vy, vx = divmod(i, PUYO_W)
+                x1, y1 = ox + vx * c, oy + vy * c
+                if fast or draw_puyo is None:
+                    pcol = puyomod.PUYO_COLORS.get(v, ("#9AA3B8",))[0] if PUYO_OK else "#9AA3B8"
+                    if dim:
+                        pcol = mix(pcol, bg, 0.6)
+                    cv.create_oval(x1 + 1, y1 + 1, x1 + c - 1, y1 + c - 1, fill=pcol, outline="")
+                else:
+                    draw_puyo(cv, x1, y1, c, v, links=0, dim=dim, bg=bg)
+            pi = d.get("pi", -1)
+            if 11 <= pi <= 44 and not dim:
+                pc, cc = divmod(pi, 10)
+                px, py = d.get("x", 2), d.get("y", 1)
+                dx, dy = ((0, -1), (1, 0), (0, 1), (-1, 0))[d.get("r", 0) % 4]
+                for gx, gy, col_id, piv in ((px, py, pc, True), (px + dx, py + dy, cc, False)):
+                    vy = gy - PUYO_DEAD_ROW
+                    if 0 <= gx < PUYO_W and 0 <= vy < PUYO_VISIBLE_H and col_id in (1, 2, 3, 4):
+                        x1, y1 = ox + gx * c, oy + vy * c
+                        if fast or draw_puyo is None:
+                            pcol = puyomod.PUYO_COLORS.get(col_id, ("#FFFFFF",))[0] if PUYO_OK else "#FFFFFF"
+                            cv.create_oval(x1 + 1, y1 + 1, x1 + c - 1, y1 + c - 1, fill=pcol, outline="")
+                        else:
+                            draw_puyo(cv, x1, y1, c, col_id, is_pivot=piv, bg=bg)
+            return
 
         def col(v):
             x = cell_color(th, v)
@@ -4339,19 +4988,21 @@ class MultiplayerController:
         W, H = WIDTH * c, HEIGHT * c
         nick = self.spec_target
         lh = int(c * 0.8)
-        c2 = max(4, min(W // WIDTH, (H - top - lh) // HEIGHT))
-        bw, bh = c2 * WIDTH, c2 * HEIGHT
-        ox, oy = (W - bw) // 2, top + lh
         d = self.spec_boards.get(nick)
+        is_p = (d.get("k") == "p") if d else (self.match_kinds.get(nick) == "p")
+        bw_n, bh_n = (PUYO_W, PUYO_VISIBLE_H) if is_p else (WIDTH, HEIGHT)
+        c2 = max(4, min(W // bw_n, (H - top - lh) // bh_n))
+        bw, bh = c2 * bw_n, c2 * bh_n
+        ox, oy = (W - bw) // 2, top + lh
         dead = nick in self.dead_ids
         cap = f"{nick or '-'}{' 💀' if dead else ''}"
         if d:
-            cap += f"   SCORE {d['sc']:,}  LINES {d['ln']}"
+            cap += f"   SCORE {d['sc']:,}  {'PUYO' if is_p else 'LINES'} {d['ln']}"
         cv.create_text(W / 2, top + lh / 2, text=cap, fill=th["C_CYAN"],
                        font=(FONT, max(8, int(c * 0.34)), "bold"))
-        for i in range(1, WIDTH):
+        for i in range(1, bw_n):
             cv.create_line(ox + i * c2, oy, ox + i * c2, oy + bh, fill=th["C_GRID"])
-        for j in range(1, HEIGHT):
+        for j in range(1, bh_n):
             cv.create_line(ox, oy + j * c2, ox + bw, oy + j * c2, fill=th["C_GRID"])
         cv.create_rectangle(ox - 1, oy - 1, ox + bw + 1, oy + bh + 1, outline=th["C_CYAN"])
         if d:
@@ -4376,11 +5027,13 @@ class MultiplayerController:
         for i, nick in enumerate(ids):
             r, cc = divmod(i, cols)
             tx, ty = cc * tw, top + r * tH
-            gc = max(2, min((tw - 6) // WIDTH, (tH - lh - 6) // HEIGHT))
-            bw, bh = gc * WIDTH, gc * HEIGHT
-            ox, oy = tx + (tw - bw) // 2, ty + lh + 2
             dead = nick in self.dead_ids
             d = self.spec_boards.get(nick)
+            is_p = (d.get("k") == "p") if d else (self.match_kinds.get(nick) == "p")
+            bw_n, bh_n = (PUYO_W, PUYO_VISIBLE_H) if is_p else (WIDTH, HEIGHT)
+            gc = max(2, min((tw - 6) // bw_n, (tH - lh - 6) // bh_n))
+            bw, bh = gc * bw_n, gc * bh_n
+            ox, oy = tx + (tw - bw) // 2, ty + lh + 2
             cv.create_rectangle(ox - 1, oy - 1, ox + bw + 1, oy + bh + 1,
                                 outline=th["C_GRID"] if dead else th["C_CYAN"], fill=th["C_BG"])
             if d:
@@ -4388,7 +5041,8 @@ class MultiplayerController:
             if dead:
                 cv.create_line(ox, oy, ox + bw, oy + bh, fill="#FF3B3B", width=2)
                 cv.create_line(ox, oy + bh, ox + bw, oy, fill="#FF3B3B", width=2)
-            label = ("💀 " if dead else "") + nick[:10] + (f"  {d['ln']}줄" if d else "")
+            unit = "P" if is_p else "줄"
+            label = ("💀 " if dead else "") + nick[:10] + (f"  {d['ln']}{unit}" if d else "")
             cv.create_text(tx + tw / 2, ty + lh / 2 + 1, text=label,
                            fill=th["C_GRID_IMG"] if dead else th["C_TEXT"],
                            font=(FONT, max(7, int(c * 0.3)), "bold"))
@@ -4431,6 +5085,25 @@ class MultiplayerController:
                 self.app.root.after_cancel(self.app.results_job)
             self.app.results_job = self.app.root.after(4000, self.back_to_waiting)
             return
+        if self.my_kind == "p" and not self.spectator:
+            if self.puyo_view is not None and self.puyo_view.alive:
+                self.puyo_last_score = self.puyo_view.core.score
+                self.puyo_last_chain = self.puyo_view.core.max_chain
+                self.puyo_view.stop_for_result("🏆 승리!" if ev.get("winner") == me else "대전 종료")
+                self.puyo_view = None
+            self.app.game_over = True
+            info = {
+                "winner": ev.get("winner"),
+                "ranking": ranking,
+                "rank": ranking.index(me) + 1 if me in ranking else None,
+                "score": self.puyo_last_score,
+                "max_chain": self.puyo_last_chain,
+            }
+            if ev.get("winner") == me:
+                self.app.play("record")
+            self.app.audio.set_track(None)
+            self.app.open_page("puyo_results", self.build_puyo_results, info)
+            return
         if ev.get("winner") == me and not self.app.game_over:
             self.finish_multi_win(ranking)
             return
@@ -4442,16 +5115,59 @@ class MultiplayerController:
             self.app.draw()
             self.app.schedule_results(1200)
 
+    def surrender(self, confirm=True):
+        """현재 대전 항복(서렌). 방 연결은 유지하고 즉시 탈락 처리(다인전은 관전 전환)."""
+        if self.app.mode != "multi" or not self.net_in_match or self.spectator or self.app.game_over:
+            return False
+        if confirm:
+            ok = messagebox.askyesno(
+                "서렌 (항복)",
+                "현재 대전에서 항복하시겠습니까?\n"
+                "(방 연결은 유지되며, 남은 인원이 있으면 관전으로 전환됩니다.)",
+            )
+            if not ok:
+                return False
+            if self.app.mode != "multi" or not self.net_in_match or self.spectator or self.app.game_over:
+                return False
+        if self.my_kind == "p":
+            if self.puyo_view is not None:
+                self.puyo_last_score = self.puyo_view.core.score
+                self.puyo_last_chain = self.puyo_view.core.max_chain
+                self.puyo_view.core.game_over = True
+                self.puyo_view.close()
+            self.on_puyo_dead()
+            if self.net_in_match and not self.app.ai_vs.active:
+                self.app.status.config(text="🏳 서렌! 남은 플레이어를 관전 중이에요.")
+            return True
+        if self.app.core is None:
+            return False
+        self.app.end_game()
+        if self.net_in_match and not self.app.ai_vs.active:
+            self.app.status.config(
+                text=f"🏳 서렌! 격자 보기로 전환 (남은 {max(0, self.alive_now - 1)}명)"
+            )
+        return True
+
     def leave_match(self):
         """대전/방 나가기. 아직 살아 있으면 탈락 처리 후 연결 종료"""
-        if self.app.mode == "multi" and self.app.core is not None and self.net_in_match \
-                and not self.app.game_over and not self.spectator:
-            self.app.end_game()
+        if self.app.mode == "multi" and self.net_in_match and not self.app.game_over and not self.spectator:
+            if self.my_kind == "p":
+                self.app.game_over = True
+                if self.puyo_view is not None:
+                    self.puyo_view.close()
+                    self.puyo_view = None
+                self.app.net.report_dead()
+            elif self.app.core is not None:
+                self.app.end_game()
+        self.puyo_view = None
         self.spectator = False
         self.net_in_match = False
         if self.board_job is not None:
             self.app.root.after_cancel(self.board_job)
             self.board_job = None
+        self.chat_log = []
+        self.app.ai_vs.cleanup()
+        self.app.ai_vs.last_match = False
         self.app.net.leave()
 
 
@@ -4480,6 +5196,9 @@ class Tetris:
         self.menu = MenuPages(self)
         self.window = WindowController(self)
         self.multi = MultiplayerController(self)
+        self.ai_vs = AIVersusController(self)
+        self._muted = False
+        self._pre_mute = (True, True)
         self.load_settings()
         self.apply_sens()
 
@@ -4727,6 +5446,25 @@ class Tetris:
         write_json(HIGHSCORE_FILE, {"high_score": self.best_score(),
                                     "high_scores": self.scores})
 
+    def toggle_mute(self):
+        """단축키 M: 효과음·BGM 일괄 음소거/복원"""
+        if not self._muted:
+            self._pre_mute = (self.audio.sfx_on, self.audio.bgm_on)
+            self._muted = True
+            self.audio.sfx_on = False
+            self.audio.set_bgm_on(False)
+            msg = "🔇 전체 음소거 (M 으로 해제)"
+        else:
+            sfx_o, bgm_o = self._pre_mute
+            self._muted = False
+            self.audio.sfx_on = sfx_o
+            self.audio.set_bgm_on(bgm_o)
+            msg = "🔊 음소거 해제"
+        if self.screen == "game":
+            self.status.config(text=msg)
+        elif self.multi.puyo_view is not None and self.multi.puyo_view.alive:
+            self.multi.puyo_view.set_status(msg)
+
     def on_close(self):
         def _safe(fn, label):
             try:
@@ -4759,6 +5497,7 @@ class Tetris:
         _safe(self.menu.cleanup, "menu.cleanup")
         _safe(self.window.cleanup, "window.cleanup")
         _safe(self.multi.cleanup, "multi.cleanup")
+        _safe(self.ai_vs.cleanup, "ai_vs.cleanup")
         self.root.destroy()
 
     # ======================================================
@@ -4858,6 +5597,10 @@ class Tetris:
         self.btn_target = self.make_button(btns, "", self.cycle_target, width=24)
         self.btn_target.grid(row=len(rows), column=0, columnspan=2, padx=2, pady=2)
         self.btn_target.grid_remove()          # 멀티플레이일 때만 표시
+
+        self.btn_surrender = self.make_button(btns, "🏳 서렌 (항복)", self.multi.surrender, width=24)
+        self.btn_surrender.grid(row=len(rows) + 1, column=0, columnspan=2, padx=2, pady=2)
+        self.btn_surrender.grid_remove()       # 멀티/AI 대전 중 생존 시만 표시
 
         if not SOUND_OK:
             self.btn_sound.config(state="disabled")
@@ -4999,7 +5742,7 @@ class Tetris:
 
 
 
-    STATEFUL_PAGES = ("replay_view", "calib", "lobby", "waiting", "puyo")
+    STATEFUL_PAGES = ("replay_view", "calib", "lobby", "waiting", "puyo", "puyo_versus")
 
 
 
@@ -5079,8 +5822,11 @@ class Tetris:
 
     def open_page(self, name, builder, *args):
         """게임 화면 대신 페이지(메뉴/통계/설정 등)를 보여준다"""
-        if self.in_match() and self.screen == "game":
-            self.status.config(text="대전 중에는 다른 화면으로 갈 수 없어요. (☰ 메뉴 = 나가기)")
+        if self.in_match() and self.screen in ("game", "puyo_versus"):
+            if self.screen == "game":
+                self.status.config(text="대전 중에는 다른 화면으로 갈 수 없어요. (☰ 메뉴 = 나가기)")
+            elif self.multi.puyo_view is not None:
+                self.multi.puyo_view.set_status("대전 중에는 다른 화면으로 갈 수 없어요. (Esc = 나가기)")
             return
         self.leave_game_screen()
         self.close_page()
@@ -5094,7 +5840,7 @@ class Tetris:
         self.page.pack_propagate(False)
         self.page.pack(expand=True)
         builder(self.page, *args)
-        if name != "puyo":
+        if name not in ("puyo", "puyo_versus"):
             self.audio.set_track("menu")
 
     def refresh_page(self):
@@ -5133,12 +5879,17 @@ class Tetris:
         self.title_label.config(text="SPRINT" if sprint else "VERSUS" if multi else "TETRIS")
         if multi:
             self.btn_target.grid()
+            if self.multi.spec_active():
+                self.btn_surrender.grid_remove()
+            else:
+                self.btn_surrender.grid()
             self.update_target_button()
             self.spec_frame.pack(side="left", anchor="n", padx=(0, 10))
             self.refresh_spec_panel()
             self.draw_spec()
         else:
             self.btn_target.grid_remove()
+            self.btn_surrender.grid_remove()
             self.spec_frame.pack_forget()
         if sprint or multi:
             self.btn_mode.config(text="레벨 해당 없음", state="disabled")
@@ -5690,6 +6441,13 @@ class Tetris:
             if self.multi.board_job is not None:
                 self.root.after_cancel(self.multi.board_job)
                 self.multi.board_job = None
+            if self.ai_vs.active:
+                self.ai_vs.on_player_dead()
+                self.play("gameover")
+                self.audio.set_track(None)
+                self.update_time_label()
+                self.draw()
+                return
             self.net.report_dead()
             self.multi.spec_view, self.multi.spec_page = "grid", 0       # 탈락하면 격자 보기로 자동 전환
             self.refresh_spec_panel()
@@ -5957,11 +6715,30 @@ class Tetris:
         if key == "f11":
             self.toggle_fullscreen()
             return
+        focused = None
+        try:
+            focused = self.root.focus_get()
+        except Exception:
+            focused = None
+        in_entry = isinstance(focused, tk.Entry)
+        bound_keys = set(self.keys.values())
+        if not in_entry and key == "m" and not (self.screen == "game" and key in bound_keys):
+            self.toggle_mute()
+            return
+        if (not in_entry and key == "r" and self.screen == "game" and self.mode != "multi"
+                and not self.settings.winfo_ismapped() and key not in bound_keys):
+            self.restart()
+            self.start_game()
+            return
         if key == "escape":
             if self.window.fullscreen:
                 self.toggle_fullscreen()
             elif self.screen == "waiting":
                 self.leave_waiting()
+            elif self.screen == "puyo_versus":
+                self.go_menu()
+            elif self.screen == "puyo_results":
+                self.exit_results_to_menu()
             elif self.screen == "results" and self.mode == "multi":
                 self.exit_results_to_menu()
             elif self.screen not in ("game", "menu"):
@@ -6237,9 +7014,11 @@ class Tetris:
         self.show_menu()
 
     def play_again(self):
-        if self.mode == "multi":             # 대전은 대기실로 돌아가 다시 준비
+        if self.mode == "multi":             # 대전은 대기실(또는 AI 재대전)로
             if self.net.connected:
                 self.open_page("waiting", self.build_waiting)
+            elif self.ai_vs.last_match:
+                self.ai_vs.start_ai_match()
             else:
                 self.open_lobby()
             return

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NEON TETRIS 통신 모듈 v5.6.0  (tetris.py 와 같은 폴더에 두세요)
+NEON TETRIS 통신 모듈 v5.8.0  (tetris.py 와 같은 폴더에 두세요)
 - 로컬 대전: UDP 9998(방 탐색) / TCP 9999(방장 중계 유지) + 12초 재접속 복귀
 - 온라인 대전: 공개 MQTT 브로커 TLS(8883) 기반 중계 없는 직접 통신(P2P)
   · 제어(/ctrl), 공격(/atk/{cid}), 보드(/b/{cid}) 토픽 분리 → 방장 중계 부하 제거
@@ -10,6 +10,7 @@ NEON TETRIS 통신 모듈 v5.6.0  (tetris.py 와 같은 폴더에 두세요)
 - 브로커 주소/포트는 아래 [설정] 에서만 바꾸면 돼요.
 """
 import json
+import hashlib
 import time
 import queue
 import socket
@@ -23,7 +24,7 @@ MQTT_PORT = 8883               # 8883 = TLS 암호화 (1883 은 암호화 없음
 MQTT_TLS = True
 MQTT_ROOT = "neontetris_online_v2"
 # ---------------------------------------------------------------------
-VERSION = "5.6.0"                # tetris.py 가 시작할 때 같은 값으로 덮어써요
+VERSION = "5.8.0"                # tetris.py 가 시작할 때 같은 값으로 덮어써요
 
 # paho-mqtt: 없으면 온라인 대전만 비활성 (임포트 시 동기 pip install 차단 방지)
 MQTT_OK = False
@@ -50,7 +51,32 @@ CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 # 로컬 참가자가 방장에게 받아 그대로 화면 이벤트로 넘기는 메시지 종류
 FORWARD_KINDS = ("START", "SPEC_START", "ATTACK", "ELIMINATED", "RESULT", "ROOM_CLOSED",
                  "JOIN_FAIL", "RULES", "BOARD", "ROLE_FAIL",
-                 "PLAYER_OFFLINE", "PLAYER_RECONNECTED")
+                 "PLAYER_OFFLINE", "PLAYER_RECONNECTED", "CHAT")
+
+
+def _hash_pw(pw):
+    p = str(pw or "").strip()
+    if not p:
+        return ""
+    return hashlib.sha256(("nt_pw:" + p).encode("utf-8")).hexdigest()[:24]
+
+
+VALID_KINDS = ("t", "p")
+
+
+def _norm_kind(k):
+    return k if k in VALID_KINDS else "t"
+
+
+def _norm_kinds_map(raw, ids=None):
+    out = {}
+    if isinstance(raw, dict):
+        for nick, k in raw.items():
+            out[str(nick)[:20]] = _norm_kind(k)
+    if ids is not None:
+        for nick in ids:
+            out.setdefault(nick, "t")
+    return out
 
 
 def _ver_ok(other):
@@ -115,7 +141,7 @@ class LocalNet:
                 pass
 
     # ---------------- 로컬 방장 ----------------
-    def start_host(self, room_name):
+    def start_host(self, room_name, password=""):
         """로컬 방 만들기. 포트가 이미 쓰이는 중이면 (False, 이유) 를 돌려줌"""
         nm = self.nm
         nm.leave()
@@ -131,6 +157,7 @@ class LocalNet:
             nm.session += 1
             sid = nm.session
             nm.reset()
+            nm.room_pw_hash = _hash_pw(password)
             nm.is_host = True
             nm.connected = True
             nm.is_ready = True
@@ -157,7 +184,7 @@ class LocalNet:
                     info = {"room": nm.room_name, "ip": ip, "port": TCP_PORT,
                             "count": cnt,
                             "specs": len(nm.clients) + 1 - cnt,
-                            "max": MAX_PLAYERS,
+                            "max": MAX_PLAYERS, "locked": bool(nm.room_pw_hash),
                             "playing": nm.in_game, "ver": VERSION}
                 bc.sendto(json.dumps(info).encode("utf-8"), ("<broadcast>", UDP_PORT))
             except Exception:
@@ -210,18 +237,19 @@ class LocalNet:
                 return
             conn = info.get("conn")
             data = {"type": "SPEC_START", "players": list(nm.match_ids),
-                    "dead": list(nm.dead_order)}
+                    "dead": list(nm.dead_order), "kinds": dict(nm.match_kinds)}
         self.send(conn, data)
 
     def update_players(self):
         nm = self.nm
         with nm.lock:
             nm.players = [{"id": nm.nickname, "ready": True, "is_host": True,
-                           "spec": nm.host_spec, "offline": False}]
+                           "spec": nm.host_spec, "offline": False, "kind": _norm_kind(nm.host_kind)}]
             for nick, info in nm.clients.items():
                 nm.players.append({"id": nick, "ready": info["ready"], "is_host": False,
                                    "spec": bool(info.get("spec")),
-                                   "offline": info.get("offline_since") is not None})
+                                   "offline": info.get("offline_since") is not None,
+                                   "kind": _norm_kind(info.get("kind"))})
             plist = list(nm.players)
             rules_info = dict(nm.rules_info, type="RULES") if nm.rules_info else None
         self.broadcast({"type": "PLAYER_LIST", "list": plist})
@@ -238,11 +266,11 @@ class LocalNet:
         pid = None
         with nm.lock:
             existing = set(nm.clients.keys()) | {nm.nickname}
-            bad, code = nm._check_join(nick, msg.get("ver"), spec, existing)
+            bad, code = nm._check_join(nick, msg.get("ver"), spec, existing, msg.get("pw", ""))
             if not bad:
                 pid = nick
                 nm.clients[pid] = {
-                    "conn": conn, "ready": False, "spec": spec,
+                    "conn": conn, "ready": False, "spec": spec, "kind": "t",
                     "token": tok, "offline_since": None, "queued_attacks": [],
                 }
         if bad:
@@ -282,6 +310,7 @@ class LocalNet:
                     "match_id": nm.match_id,
                     "dead": list(nm.dead_order),
                     "left": len(nm.alive),
+                    "kinds": dict(nm.match_kinds),
                     "last_result": nm.last_result if not nm.in_game else None,
                 }
         if bad:
@@ -358,6 +387,14 @@ class LocalNet:
                         self.set_client_watch(pid, msg.get("targets", msg.get("target")))
                     elif kind == "ROLE":
                         self.set_role(pid, bool(msg.get("spec")))
+                    elif kind == "KIND":
+                        self.set_client_kind(pid, msg.get("kind"))
+                    elif kind == "CHAT":
+                        txt = str(msg.get("text", "")).strip()[:120]
+                        if txt:
+                            em = bool(msg.get("emote"))
+                            self.broadcast({"type": "CHAT", "id": pid, "text": txt, "emote": em})
+                            nm.emit("CHAT", id=pid, text=txt, emote=em)
                 if explicit_leave:
                     break
         except Exception:
@@ -390,11 +427,26 @@ class LocalNet:
                     nm.emit("PLAYER_OFFLINE", id=pid, grace=int(RECONNECT_GRACE))
                     self.update_players()
 
-    def start_game(self, sid, mid, seed, ids, rules, limits):
+    def start_game(self, sid, mid, seed, ids, kinds, rules, limits):
         self.broadcast({"type": "START", "match_id": mid, "seed": seed,
-                        "players": ids, "rules": rules, "limits": limits})
-        self.nm.emit("START", seed=seed, players=ids, rules=rules, limits=limits)
+                        "players": ids, "kinds": kinds, "rules": rules, "limits": limits})
+        self.nm.emit("START", seed=seed, players=ids, kinds=kinds, rules=rules, limits=limits)
         threading.Thread(target=self._flush_loop, args=(sid, mid), daemon=True).start()
+
+    def set_client_kind(self, pid, gkind):
+        """로컬 방장: 참가자가 게임 종류(t/p) 변경 요청 (대기실에서만 가능)"""
+        if gkind not in VALID_KINDS:
+            return
+        nm = self.nm
+        changed = False
+        with nm.lock:
+            info = nm.clients.get(pid)
+            if info is not None and not nm.in_game:
+                info["kind"] = gkind
+                info["ready"] = False
+                changed = True
+        if changed:
+            self.update_players()
 
     def set_role(self, pid, spec):
         """로컬 방장: 참가자가 역할을 바꾸자고 요청 (대기실에서만 가능)"""
@@ -600,7 +652,7 @@ class LocalNet:
         self.send_client({"type": "READY", "ready": nm.is_ready})
         return nm.is_ready
 
-    def connect(self, ip, spectator=False):
+    def connect(self, ip, spectator=False, password=""):
         """로컬 방에 접속"""
         nm = self.nm
         nm.leave()
@@ -609,6 +661,7 @@ class LocalNet:
             sid = nm.session
             nm.reset()
             nm.want_spec = bool(spectator)
+            nm.join_pw_hash = _hash_pw(password)
             nm.server_ip = ip
             nm.token = nm._new_token()
         threading.Thread(target=self._client_loop, args=(ip, sid), daemon=True).start()
@@ -637,6 +690,8 @@ class LocalNet:
             with nm.lock:
                 nm.in_game = bool(msg.get("in_game"))
                 nm.match_id = mid_val
+                if isinstance(msg.get("kinds"), dict):
+                    nm.match_kinds = _norm_kinds_map(msg.get("kinds"))
                 watch = sorted(nm._client_watch)
             if watch:
                 self.send_client({"type": "WATCH", "targets": watch})
@@ -655,9 +710,19 @@ class LocalNet:
                     mid_val = int(msg.get("match_id", nm.match_id + 1))
                 except (TypeError, ValueError):
                     mid_val = nm.match_id + 1
+                ids = msg.get("players", [])
+                kinds = _norm_kinds_map(msg.get("kinds"), ids if isinstance(ids, list) else None)
+                msg["kinds"] = kinds
                 with nm.lock:
                     nm.in_game = True
                     nm.match_id = mid_val
+                    nm.match_kinds = dict(kinds)
+            elif kind == "SPEC_START":
+                ids = msg.get("players", [])
+                kinds = _norm_kinds_map(msg.get("kinds"), ids if isinstance(ids, list) else None)
+                msg["kinds"] = kinds
+                with nm.lock:
+                    nm.match_kinds = dict(kinds)
             elif kind == "RESULT":
                 with nm.lock:
                     nm.in_game = False
@@ -686,7 +751,7 @@ class LocalNet:
             nm.is_ready = False
             tok = nm.token
         self.send_client({"type": "JOIN", "id": nm.nickname, "ver": VERSION,
-                          "spec": nm.want_spec, "token": tok})
+                          "spec": nm.want_spec, "token": tok, "pw": nm.join_pw_hash})
         state = {"joined": False, "room_closed": False, "join_failed": False}
 
         while nm.connected and sid == nm.session:
@@ -852,15 +917,17 @@ class OnlineNet:
             "members": [
                 {"cid": m["cid"], "id": m["id"], "order": m["order"],
                  "ready": bool(m["ready"]), "spec": bool(m.get("spec")),
-                 "offline": bool(m.get("offline"))}
+                 "offline": bool(m.get("offline")), "kind": _norm_kind(m.get("kind"))}
                 for m in ordered
             ],
             "in_game": nm.in_game,
             "match_id": nm.match_id,
             "match_ids": list(nm.match_ids),
             "match_cids": dict(nm.match_cids),
+            "match_kinds": dict(nm.match_kinds),
             "dead": list(nm.dead_order),
             "rules_info": nm.rules_info,
+            "pw_hash": nm.room_pw_hash,
             "last_result": nm.last_result if not nm.in_game else None,
         }
 
@@ -892,6 +959,7 @@ class OnlineNet:
                         "ready": bool(m.get("ready")),
                         "spec": bool(m.get("spec")),
                         "offline": bool(m.get("offline")),
+                        "kind": _norm_kind(m.get("kind")),
                     }
             if new_members:
                 nm.members = new_members
@@ -914,6 +982,10 @@ class OnlineNet:
                 host_chg = (hnick, nm.is_host)
         if isinstance(st.get("match_cids"), dict):
             nm.match_cids = {str(k)[:20]: str(v)[:32] for k, v in st["match_cids"].items()}
+        if isinstance(st.get("match_kinds"), dict):
+            nm.match_kinds = _norm_kinds_map(st.get("match_kinds"))
+        if isinstance(st.get("pw_hash"), str):
+            nm.room_pw_hash = st["pw_hash"][:32]
         rinfo = st.get("rules_info")
         rules_changed = None
         if isinstance(rinfo, dict) and rinfo != nm.rules_info:
@@ -934,6 +1006,7 @@ class OnlineNet:
                 "is_host": ih,
                 "spec": bool(m.get("spec")),
                 "offline": bool(m.get("offline")),
+                "kind": _norm_kind(m.get("kind")),
             })
         nm.players = plist
         return list(plist)
@@ -1052,14 +1125,14 @@ class OnlineNet:
         }))
         self.mark_dead(nick)
 
-    def start_game(self, mid, seed, ids, mcids, rules, limits, cid, root):
+    def start_game(self, mid, seed, ids, mcids, kinds, rules, limits, cid, root):
         self.clear_board_subs()
         self.mq_publish(f"{root}/ctrl", json.dumps({
             "type": "START", "cid": cid, "match_id": mid,
-            "seed": seed, "players": ids, "cids": mcids,
+            "seed": seed, "players": ids, "cids": mcids, "kinds": kinds,
             "rules": rules, "limits": limits,
         }))
-        self.nm.emit("START", seed=seed, players=ids, rules=rules, limits=limits)
+        self.nm.emit("START", seed=seed, players=ids, kinds=kinds, rules=rules, limits=limits)
 
     def toggle_ready(self):
         nm = self.nm
@@ -1278,7 +1351,7 @@ class OnlineNet:
                 }))
             elif not is_initial_host and not joined:
                 self.mq_publish(f"{root}/ctrl", json.dumps({
-                    "type": "JOIN", "cid": cid, "id": nick, "ver": VERSION, "spec": want_spec,
+                    "type": "JOIN", "cid": cid, "id": nick, "ver": VERSION, "spec": want_spec, "pw": nm.join_pw_hash,
                 }))
 
         def on_disconnect(cl, u, rc):
@@ -1307,7 +1380,7 @@ class OnlineNet:
         c.on_disconnect = on_disconnect
         c.on_message = on_message
 
-    def start_host(self, room_name):
+    def start_host(self, room_name, password=""):
         """온라인 방 만들기 (중계 없는 MQTT P2P). 방 코드는 nm.code"""
         nm = self.nm
         nm.leave()
@@ -1322,6 +1395,7 @@ class OnlineNet:
             nm.session += 1
             sid = nm.session
             nm.reset()
+            nm.room_pw_hash = _hash_pw(password)
             nm.is_host = True
             nm.connected = True
             nm.is_ready = True
@@ -1334,7 +1408,7 @@ class OnlineNet:
             nm.next_order = 1
             nm.members = {
                 cid: {"cid": cid, "id": nm.nickname, "order": 0,
-                      "ready": True, "spec": False, "offline": False}
+                      "ready": True, "spec": False, "offline": False, "kind": "t"}
             }
             nm.mq = c
         self._attach_callbacks(c, sid, is_initial_host=True)
@@ -1348,7 +1422,7 @@ class OnlineNet:
         self.emit_players()
         return True, ""
 
-    def connect(self, code, spectator=False):
+    def connect(self, code, spectator=False, password=""):
         """온라인 방 접속 (중계 없는 MQTT P2P)"""
         nm = self.nm
         nm.leave()
@@ -1369,6 +1443,7 @@ class OnlineNet:
             sid = nm.session
             nm.reset()
             nm.want_spec = bool(spectator)
+            nm.join_pw_hash = _hash_pw(password)
             nm.online = True
             nm.connected = True
             nm.is_host = False
@@ -1387,7 +1462,7 @@ class OnlineNet:
                 if i % 6 == 5 and nm.connected:
                     self.mq_publish(f"{root}/ctrl", json.dumps({
                         "type": "JOIN", "cid": cid, "id": nm.nickname,
-                        "ver": VERSION, "spec": nm.want_spec,
+                        "ver": VERSION, "spec": nm.want_spec, "pw": nm.join_pw_hash,
                     }))
             if sid == nm.session and not nm._online_joined and nm.connected:
                 nm.emit("STATUS", text=f"방 {code} 을(를) 찾지 못했어요. 코드를 확인하거나 방장이 방을 만들었는지 확인해 주세요.")
@@ -1510,6 +1585,10 @@ class OnlineNet:
             self._ctrl_sync(scid, msg)
         elif kind == "READY":
             self._ctrl_ready(scid, msg)
+        elif kind == "KIND":
+            self._ctrl_kind(scid, msg)
+        elif kind == "CHAT":
+            self._ctrl_chat(scid, msg)
         elif kind == "ROLE_REQ":
             self._ctrl_role_req(root, scid, msg)
         elif kind == "ROLE_FAIL":
@@ -1542,11 +1621,11 @@ class OnlineNet:
                 bad, code = "", ""                # 재전송된 JOIN
             else:
                 existing_nicks = {m["id"] for m in nm.members.values()}
-                bad, code = nm._check_join(nick, msg.get("ver"), spec, existing_nicks)
+                bad, code = nm._check_join(nick, msg.get("ver"), spec, existing_nicks, msg.get("pw", ""))
                 if not bad:
                     nm.members[scid] = {
                         "cid": scid, "id": nick, "order": nm.next_order,
-                        "ready": False, "spec": spec, "offline": False,
+                        "ready": False, "spec": spec, "offline": False, "kind": "t",
                     }
                     nm.next_order += 1
             state = self.state_snapshot() if not bad else None
@@ -1594,7 +1673,9 @@ class OnlineNet:
                     nm.match_ids = list(mids) if isinstance(mids, list) else []
                     nm.dead_order = list(dids) if isinstance(dids, list) else []
                     nm.alive = set(nm.match_ids) - set(nm.dead_order)
-                    spec_start = (list(nm.match_ids), list(nm.dead_order))
+                    kinds = _norm_kinds_map(st.get("match_kinds"), nm.match_ids)
+                    nm.match_kinds = dict(kinds)
+                    spec_start = (list(nm.match_ids), list(nm.dead_order), dict(kinds))
         if is_me_joining:
             nm.emit("CONNECTED", ip=nm.code)
         if rules_chg:
@@ -1603,7 +1684,7 @@ class OnlineNet:
             nm.emit("HOST_CHANGED", host=host_chg[0], is_me=host_chg[1], reason="sync")
         self.emit_players()
         if spec_start is not None:
-            nm.emit("SPEC_START", players=spec_start[0], dead=spec_start[1])
+            nm.emit("SPEC_START", players=spec_start[0], dead=spec_start[1], kinds=spec_start[2])
 
     def _ctrl_state(self, scid, msg):
         nm = self.nm
@@ -1712,6 +1793,37 @@ class OnlineNet:
             nm.rules_info = rinfo
         nm.emit("RULES", rules=rinfo["rules"], limits=rinfo["limits"])
 
+    def _ctrl_chat(self, scid, msg):
+        nm = self.nm
+        if not scid or scid == nm.cid:
+            return
+        txt = str(msg.get("text", "")).strip()[:120]
+        if not txt:
+            return
+        with nm.lock:
+            m = nm.members.get(scid)
+            if m is None:
+                return
+            nick = m["id"]
+        nm.emit("CHAT", id=nick, text=txt, emote=bool(msg.get("emote")))
+
+    def _ctrl_kind(self, scid, msg):
+        nm = self.nm
+        if scid == nm.cid:
+            return
+        gkind = msg.get("kind")
+        if gkind not in VALID_KINDS:
+            return
+        changed = False
+        with nm.lock:
+            if not nm.in_game and scid in nm.members:
+                nm.members[scid]["kind"] = gkind
+                if scid != nm.host_cid:
+                    nm.members[scid]["ready"] = False
+                changed = True
+        if changed:
+            self.emit_players()
+
     def _ctrl_start(self, scid, msg):
         nm = self.nm
         if scid == nm.cid:
@@ -1720,6 +1832,7 @@ class OnlineNet:
         if not isinstance(ids, list):
             return
         mcids = msg.get("cids", {})
+        kinds = _norm_kinds_map(msg.get("kinds"), ids)
         with nm.lock:
             if nm.host_cid and nm.host_cid in nm.members and scid != nm.host_cid:
                 return
@@ -1729,6 +1842,7 @@ class OnlineNet:
                 return
             nm.match_ids = list(ids)
             nm.match_cids = {str(k)[:20]: str(v)[:32] for k, v in mcids.items()} if isinstance(mcids, dict) else {}
+            nm.match_kinds = dict(kinds)
             nm.alive = set(ids)
             nm.dead_order = []
             nm.last_result = None
@@ -1738,7 +1852,7 @@ class OnlineNet:
             nm._rx_sent_at.clear()
             nm._rx_pending.clear()
         self.clear_board_subs()
-        nm.emit("START", seed=msg.get("seed", 0), players=ids,
+        nm.emit("START", seed=msg.get("seed", 0), players=ids, kinds=kinds,
                 rules=msg.get("rules"), limits=msg.get("limits"))
 
     def _ctrl_dead(self, scid, msg):
@@ -1833,7 +1947,7 @@ class OnlineNet:
 # 3) 통합 통신 관리자 (공통 상태 + 로컬/온라인 공개 API 파사드)
 # ==========================================================
 class NetworkManager:
-    BOARD_KEYS = ("b", "pi", "r", "x", "y", "sc", "ln", "inc")
+    BOARD_KEYS = ("b", "pi", "r", "x", "y", "sc", "ln", "inc", "k")
 
     def __init__(self):
         self.events = queue.Queue()
@@ -1870,6 +1984,11 @@ class NetworkManager:
         self._client_watch = set()   # 클라이언트 본인이 보고 있는 사람들 (재접속 시 복구용)
         self.last_board = {}         # {닉네임: 마지막 보드 스냅샷}
         self.host_spec = False       # 로컬 방장 본인이 관전자인가
+        self.host_kind = "t"         # 로컬 방장 본인의 게임 종류 ("t" / "p")
+        self.match_kinds = {}        # 이번 대전 {닉네임: "t" | "p"}
+        self.room_pw_hash = ""       # 방 비밀번호 해시 (빈 문자열 = 공개 방)
+        self.join_pw_hash = ""       # 입장 시 입력한 비밀번호 해시
+        self._last_chat_ts = 0.0
         self.want_spec = False       # 접속 시 관전 희망 여부
         self.match_ids = []          # 이번 대전 참가자 목록
         self.sent_at = {}            # 로컬 방장 {(보는사람, 보이는사람): 마지막 전송 시각}
@@ -1952,10 +2071,12 @@ class NetworkManager:
         n = 0 if self.host_spec else 1
         return n + sum(1 for i in self.clients.values() if not i.get("spec"))
 
-    def _check_join(self, nick, ver, spec, existing_nicks):
+    def _check_join(self, nick, ver, spec, existing_nicks, pw_hash=""):
         """입장 검사 (lock 안에서 호출). (실패 이유, 코드) - 통과하면 ("", "")"""
         if not _ver_ok(ver):
             return f"버전이 달라요 (방장 v{VERSION}). 같은 버전(MAJOR.MINOR)으로 맞춰 주세요", "VERSION"
+        if self.room_pw_hash and str(pw_hash or "") != self.room_pw_hash:
+            return "방 비밀번호가 틀렸어요", "PASSWORD"
         if not nick:
             return "닉네임이 비어 있어요", "NICK"
         if nick in existing_nicks:
@@ -1997,17 +2118,45 @@ class NetworkManager:
         return self.want_spec
 
     # ---------------- 통합 공개 API (로컬 / 온라인 분기) ----------------
-    def start_host(self, room_name):
-        return self.local.start_host(room_name)
+    def start_host(self, room_name, password=""):
+        return self.local.start_host(room_name, password=password)
 
-    def connect(self, ip, spectator=False):
-        return self.local.connect(ip, spectator=spectator)
+    def connect(self, ip, spectator=False, password=""):
+        return self.local.connect(ip, spectator=spectator, password=password)
 
-    def start_online_host(self, room_name):
-        return self.online_net.start_host(room_name)
+    def start_online_host(self, room_name, password=""):
+        return self.online_net.start_host(room_name, password=password)
 
-    def connect_online(self, code, spectator=False):
-        return self.online_net.connect(code, spectator=spectator)
+    def connect_online(self, code, spectator=False, password=""):
+        return self.online_net.connect(code, spectator=spectator, password=password)
+
+    def send_chat(self, text, emote=False):
+        """대기실/관전 채팅 및 빠른 이모티콘 전송 (0.35초 쿨다운)"""
+        txt = str(text or "").strip()[:120]
+        if not txt or not self.connected:
+            return False
+        now = time.time()
+        with self.lock:
+            if now - self._last_chat_ts < 0.35:
+                return False
+            self._last_chat_ts = now
+            online = self.online
+            is_host = self.is_host
+            root = self.topic_root
+            cid = self.cid
+            nick = self.nickname
+        em = bool(emote)
+        if online:
+            self.online_net.mq_publish(f"{root}/ctrl", json.dumps({
+                "type": "CHAT", "cid": cid, "id": nick, "text": txt, "emote": em,
+            }))
+            self.emit("CHAT", id=nick, text=txt, emote=em)
+        elif is_host:
+            self.local.broadcast({"type": "CHAT", "id": nick, "text": txt, "emote": em})
+            self.emit("CHAT", id=nick, text=txt, emote=em)
+        else:
+            self.local.send_client({"type": "CHAT", "text": txt, "emote": em})
+        return True
 
     def search_rooms(self, seconds=1.5):
         return self.local.search_rooms(seconds=seconds)
@@ -2035,10 +2184,17 @@ class NetworkManager:
                 ordered = sorted(self.members.values(), key=lambda m: (m["order"], m["cid"]))
                 ids = [m["id"] for m in ordered if not m.get("spec")]
                 mcids = {m["id"]: m["cid"] for m in ordered if not m.get("spec")}
+                kinds = {m["id"]: _norm_kind(m.get("kind")) for m in ordered if not m.get("spec")}
             else:
                 ids = [] if self.host_spec else [self.nickname]
                 ids += [n for n, i in self.clients.items() if not i.get("spec")]
                 mcids = {}
+                kinds = {}
+                if not self.host_spec:
+                    kinds[self.nickname] = _norm_kind(self.host_kind)
+                for n, i in self.clients.items():
+                    if not i.get("spec"):
+                        kinds[n] = _norm_kind(i.get("kind"))
             if len(ids) < 2:
                 return False, "참가자가 2명 이상 있어야 시작할 수 있어요 (관전자는 제외)"
             off = self._offline_players()
@@ -2052,6 +2208,7 @@ class NetworkManager:
             mid = self.match_id
             self.match_ids = list(ids)
             self.match_cids = dict(mcids)
+            self.match_kinds = dict(kinds)
             self.alive = set(ids)
             self.dead_order = []
             self.last_result = None
@@ -2069,9 +2226,9 @@ class NetworkManager:
             root = self.topic_root
             cid = self.cid
         if online:
-            self.online_net.start_game(mid, seed, ids, mcids, rules, limits, cid, root)
+            self.online_net.start_game(mid, seed, ids, mcids, kinds, rules, limits, cid, root)
         else:
-            self.local.start_game(sid, mid, seed, ids, rules, limits)
+            self.local.start_game(sid, mid, seed, ids, kinds, rules, limits)
         return True, ""
 
     def set_host_spec(self, spec):
@@ -2098,6 +2255,49 @@ class NetworkManager:
             self.online_net.emit_players()
         else:
             self.local.update_players()
+        return True, ""
+
+    def set_my_kind(self, gkind):
+        """대기실에서 내 게임 종류("t" 테트리스 / "p" 뿌요) 변경. (성공 여부, 안내)"""
+        if gkind not in VALID_KINDS:
+            return False, "지원하지 않는 게임 종류예요"
+        with self.lock:
+            if not self.connected:
+                return False, "방에 연결되어 있지 않아요"
+            if self.in_game:
+                return False, "대전 중에는 게임 종류를 바꿀 수 없어요"
+            if self.online:
+                if self.cid in self.members:
+                    self.members[self.cid]["kind"] = gkind
+                    if not self.is_host:
+                        self.members[self.cid]["ready"] = False
+                        self.is_ready = False
+                state = self.online_net.state_snapshot() if self.is_host else None
+                root = self.topic_root
+                cid = self.cid
+                is_host = self.is_host
+                online = True
+            else:
+                if self.is_host:
+                    self.host_kind = gkind
+                else:
+                    self.is_ready = False
+                state = None
+                root = ""
+                cid = ""
+                is_host = self.is_host
+                online = False
+        if online:
+            if is_host:
+                self.online_net.mq_publish(f"{root}/ctrl", json.dumps({"type": "STATE", "cid": cid, "state": state}))
+            else:
+                self.online_net.mq_publish(f"{root}/ctrl", json.dumps({"type": "KIND", "cid": cid, "kind": gkind}))
+            self.online_net.emit_players()
+        else:
+            if is_host:
+                self.local.update_players()
+            else:
+                self.local.send_client({"type": "KIND", "kind": gkind})
         return True, ""
 
     def toggle_role(self):
