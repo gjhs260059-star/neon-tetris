@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NEON TETRIS 통신 모듈 v5.9.1  (tetris.py 와 같은 폴더에 두세요)
+NEON TETRIS 통신 모듈 v5.10.0  (tetris.py 와 같은 폴더에 두세요)
 - 로컬 대전: UDP 9998(방 탐색) / TCP 9999(방장 중계 유지) + 12초 재접속 복귀
 - 온라인 대전: 공개 MQTT 브로커 TLS(8883) 기반 중계 없는 직접 통신(P2P)
   · 제어(/ctrl), 공격(/atk/{cid}), 보드(/b/{cid}) 토픽 분리 → 방장 중계 부하 제거
@@ -10,6 +10,8 @@ NEON TETRIS 통신 모듈 v5.9.1  (tetris.py 와 같은 폴더에 두세요)
 - 브로커 주소/포트는 아래 [설정] 에서만 바꾸면 돼요.
 """
 import json
+import re
+import base64
 import hashlib
 import time
 import queue
@@ -24,7 +26,7 @@ MQTT_PORT = 8883               # 8883 = TLS 암호화 (1883 은 암호화 없음
 MQTT_TLS = True
 MQTT_ROOT = "neontetris_online_v2"
 # ---------------------------------------------------------------------
-VERSION = "5.9.1"                # tetris.py 가 시작할 때 같은 값으로 덮어써요
+VERSION = "5.10.0"                # tetris.py 가 시작할 때 같은 값으로 덮어써요
 
 # paho-mqtt: 없으면 온라인 대전만 비활성 (임포트 시 동기 pip install 차단 방지)
 MQTT_OK = False
@@ -51,7 +53,25 @@ CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 # 로컬 참가자가 방장에게 받아 그대로 화면 이벤트로 넘기는 메시지 종류
 FORWARD_KINDS = ("START", "SPEC_START", "ATTACK", "ELIMINATED", "RESULT", "ROOM_CLOSED",
                  "JOIN_FAIL", "RULES", "BOARD", "ROLE_FAIL",
-                 "PLAYER_OFFLINE", "PLAYER_RECONNECTED", "CHAT")
+                 "PLAYER_OFFLINE", "PLAYER_RECONNECTED", "CHAT", "BG")
+
+MAX_BG_B64 = 24576             # 상대 배경 썸네일 Base64 상한 (약 18KB 바이너리)
+_B64_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
+
+
+def _validate_bg_b64(img):
+    """공유용 JPEG Base64 썸네일 검증 (길이·문자셋·JPEG 매직바이트 0xFF 0xD8)."""
+    if not isinstance(img, str) or not (4 <= len(img) <= MAX_BG_B64):
+        return ""
+    if not _B64_RE.match(img):
+        return ""
+    try:
+        raw = base64.b64decode(img, validate=True)
+    except Exception:
+        return ""
+    if len(raw) < 4 or raw[0] != 0xFF or raw[1] != 0xD8:
+        return ""
+    return img
 
 
 def _hash_pw(pw):
@@ -395,6 +415,10 @@ class LocalNet:
                             em = bool(msg.get("emote"))
                             self.broadcast({"type": "CHAT", "id": pid, "text": txt, "emote": em})
                             nm.emit("CHAT", id=pid, text=txt, emote=em)
+                    elif kind == "BG_REQ":
+                        self._route_bg_req(pid, conn, msg)
+                    elif kind == "BG":
+                        self._route_bg_reply(pid, msg)
                 if explicit_leave:
                     break
         except Exception:
@@ -432,6 +456,80 @@ class LocalNet:
                         "players": ids, "kinds": kinds, "rules": rules, "limits": limits})
         self.nm.emit("START", seed=seed, players=ids, kinds=kinds, rules=rules, limits=limits)
         threading.Thread(target=self._flush_loop, args=(sid, mid), daemon=True).start()
+
+    def _route_bg_req(self, requester, req_conn, msg):
+        """로컬 방장: BG_REQ 유니캐스트 처리/전달."""
+        nm = self.nm
+        target = str(msg.get("target", ""))[:20]
+        try:
+            mid = int(msg.get("match_id", 0))
+        except (TypeError, ValueError):
+            return
+        with nm.lock:
+            if not nm.in_game or mid != nm.match_id or not target or target == requester:
+                return
+            if target == nm.nickname:
+                b64 = nm.my_bg_b64 if nm._allow_bg_reply() else ""
+                dst_conn = None
+                host_nick = nm.nickname
+            else:
+                info = nm.clients.get(target)
+                dst_conn = info.get("conn") if info else None
+                b64 = ""
+                host_nick = ""
+        if b64:
+            self.send(req_conn, {"type": "BG", "id": host_nick, "match_id": mid, "img": b64})
+        elif dst_conn is not None:
+            self.send(dst_conn, {"type": "BG_REQ", "from": requester, "match_id": mid})
+
+    def _route_bg_reply(self, sender, msg):
+        """로컬 방장: 대상 클라이언트 1명(또는 방장)에게만 BG 유니캐스트 중계."""
+        nm = self.nm
+        to_nick = str(msg.get("to", ""))[:20]
+        try:
+            mid = int(msg.get("match_id", 0))
+        except (TypeError, ValueError):
+            return
+        b64 = _validate_bg_b64(msg.get("img", ""))
+        if not to_nick or not b64:
+            return
+        with nm.lock:
+            if not nm.in_game or mid != nm.match_id:
+                return
+            if to_nick == nm.nickname:
+                dst_conn = None
+                to_host = True
+            else:
+                info = nm.clients.get(to_nick)
+                dst_conn = info.get("conn") if info else None
+                to_host = False
+        if to_host:
+            nm.emit("BG", id=sender, match_id=mid, img=b64)
+        elif dst_conn is not None:
+            self.send(dst_conn, {"type": "BG", "id": sender, "match_id": mid, "img": b64})
+
+    def request_bg(self, target_nick):
+        nm = self.nm
+        target = str(target_nick or "")[:20]
+        if not target:
+            return
+        with nm.lock:
+            if not nm.connected or not nm.in_game or target == nm.nickname:
+                return
+            mid = nm.match_id
+            is_host = nm.is_host
+            if is_host:
+                info = nm.clients.get(target)
+                dst_conn = info.get("conn") if info else None
+                me_nick = nm.nickname
+            else:
+                dst_conn = None
+                me_nick = ""
+        if is_host:
+            if dst_conn is not None:
+                self.send(dst_conn, {"type": "BG_REQ", "from": me_nick, "match_id": mid})
+        else:
+            self.send_client({"type": "BG_REQ", "target": target, "match_id": mid})
 
     def set_client_kind(self, pid, gkind):
         """로컬 방장: 참가자가 게임 종류(t/p) 변경 요청 (대기실에서만 가능)"""
@@ -700,7 +798,31 @@ class LocalNet:
                 nm.emit("MATCH_SYNC", dead=msg.get("dead", []), left=msg.get("left", 0))
             elif isinstance(msg.get("last_result"), dict):
                 nm.emit("RESULT", **msg["last_result"])
+        elif kind == "BG_REQ":
+            requester = str(msg.get("from", ""))[:20]
+            try:
+                mid = int(msg.get("match_id", 0))
+            except (TypeError, ValueError):
+                return
+            with nm.lock:
+                if not nm.in_game or mid != nm.match_id or not requester or requester == nm.nickname:
+                    return
+                b64 = nm.my_bg_b64 if nm._allow_bg_reply() else ""
+                me_nick = nm.nickname
+            if b64:
+                self.send_client({"type": "BG", "to": requester, "id": me_nick, "match_id": mid, "img": b64})
         elif kind in FORWARD_KINDS:
+            if kind == "BG":
+                b64 = _validate_bg_b64(msg.get("img", ""))
+                try:
+                    mid = int(msg.get("match_id", 0))
+                except (TypeError, ValueError):
+                    return
+                with nm.lock:
+                    if not nm.in_game or mid != nm.match_id or not b64:
+                        return
+                nm.emit("BG", id=str(msg.get("id", ""))[:20], match_id=mid, img=b64)
+                return
             if kind == "ROOM_CLOSED":
                 state["room_closed"] = True
             elif kind == "JOIN_FAIL":
@@ -1342,6 +1464,7 @@ class OnlineNet:
                     nm._reconnecting = False
             cl.subscribe(f"{root}/ctrl")
             cl.subscribe(f"{root}/atk/{cid}")
+            cl.subscribe(f"{root}/bg/{cid}")
             for tcid in subs:
                 cl.subscribe(f"{root}/b/{tcid}")
             if was_reconn:
@@ -1516,6 +1639,8 @@ class OnlineNet:
             self._on_board_msg(msg)
         elif topic == f"{root}/atk/{nm.cid}":
             self._on_attack_msg(msg)
+        elif topic == f"{root}/bg/{nm.cid}":
+            self._on_bg_msg(msg)
         elif topic == f"{root}/ctrl":
             self._on_ctrl_msg(root, msg)
 
@@ -1561,6 +1686,75 @@ class OnlineNet:
                 return
         nm.emit("ATTACK", **{"from": str(msg.get("from", ""))[:20], "lines": lines})
 
+    def _on_bg_msg(self, msg):
+        """상대 배경 썸네일 직접 수신 (/bg/{my_cid})"""
+        nm = self.nm
+        if msg.get("type") != "BG":
+            return
+        scid = str(msg.get("cid", ""))[:32]
+        if not scid or scid == nm.cid:
+            return
+        try:
+            mid = int(msg.get("match_id", 0))
+        except (TypeError, ValueError):
+            return
+        b64 = _validate_bg_b64(msg.get("img", ""))
+        if not b64:
+            return
+        with nm.lock:
+            if not nm.in_game or mid != nm.match_id:
+                return
+            m = nm.members.get(scid)
+            nick = m["id"] if m is not None else str(msg.get("id", ""))[:20]
+        if nick:
+            nm.emit("BG", id=nick, match_id=mid, img=b64)
+
+    def _ctrl_bg_req(self, root, scid, msg):
+        """상대가 내 배경을 요청할 때(/ctrl BG_REQ) 옵트인·레이트리밋 검증 후 /bg/{scid}로 응답"""
+        nm = self.nm
+        if not scid or scid == nm.cid:
+            return
+        if str(msg.get("target_cid", ""))[:32] != nm.cid:
+            return
+        try:
+            mid = int(msg.get("match_id", 0))
+        except (TypeError, ValueError):
+            return
+        with nm.lock:
+            if not nm.in_game or mid != nm.match_id or not nm.my_bg_b64:
+                return
+            if not nm._allow_bg_reply():
+                return
+            b64 = nm.my_bg_b64
+            my_cid = nm.cid
+            my_nick = nm.nickname
+        self.mq_publish(f"{root}/bg/{scid}", json.dumps({
+            "type": "BG", "cid": my_cid, "id": my_nick, "match_id": mid, "img": b64,
+        }))
+
+    def request_bg(self, target_nick):
+        nm = self.nm
+        target = str(target_nick or "")[:20]
+        if not target:
+            return
+        with nm.lock:
+            if not nm.connected or not nm.in_game or target == nm.nickname:
+                return
+            tcid = nm.match_cids.get(target, "")
+            if not tcid:
+                for cid, m in nm.members.items():
+                    if m.get("id") == target:
+                        tcid = cid
+                        break
+            if not tcid or tcid == nm.cid:
+                return
+            root = nm.topic_root
+            my_cid = nm.cid
+            mid = nm.match_id
+        self.mq_publish(f"{root}/ctrl", json.dumps({
+            "type": "BG_REQ", "cid": my_cid, "target_cid": tcid, "match_id": mid,
+        }))
+
     def _on_ctrl_msg(self, root, msg):
         """3) 방 공통 제어 채널 (/ctrl)"""
         kind = msg.get("type")
@@ -1589,6 +1783,8 @@ class OnlineNet:
             self._ctrl_kind(scid, msg)
         elif kind == "CHAT":
             self._ctrl_chat(scid, msg)
+        elif kind == "BG_REQ":
+            self._ctrl_bg_req(root, scid, msg)
         elif kind == "ROLE_REQ":
             self._ctrl_role_req(root, scid, msg)
         elif kind == "ROLE_FAIL":
@@ -1955,6 +2151,8 @@ class NetworkManager:
         self._send_locks_guard = threading.Lock()
         self._send_locks = weakref.WeakKeyDictionary()
         self.nickname = f"Player_{random.randint(100, 999)}"
+        self.my_bg_b64 = ""          # 공유용 보드 배경 JPEG Base64 (reset()에서 보존)
+        self._bg_rl_ts = []          # BG 응답 레이트 리밋 (1초 최대 2회)
         self.session = 0
         self._ip_cache = ("127.0.0.1", 0.0)
         self.local = LocalNet(self)
@@ -2332,6 +2530,30 @@ class NetworkManager:
             self.online_net.set_watch(new)
             return
         self.local.set_watch(new)
+
+    def _allow_bg_reply(self):
+        """BG 응답 레이트 리밋 (lock 안에서 호출): 최근 1초 최대 2회."""
+        now = time.time()
+        self._bg_rl_ts = [t for t in self._bg_rl_ts if now - t < 1.0]
+        if len(self._bg_rl_ts) >= 2:
+            return False
+        self._bg_rl_ts.append(now)
+        return True
+
+    def set_share_bg(self, b64):
+        """공유할 보드 배경 썸네일 Base64 설정 (빈 문자열이면 공유 해제)."""
+        val = _validate_bg_b64(b64) if b64 else ""
+        with self.lock:
+            self.my_bg_b64 = val
+
+    def request_bg(self, target_nick):
+        """관전 중인 단일 상대의 배경 썸네일 온디맨드 요청."""
+        if not self.connected or not self.in_game:
+            return
+        if self.online:
+            self.online_net.request_bg(target_nick)
+            return
+        self.local.request_bg(target_nick)
 
     def send_board(self, snap):
         data = dict(zip(self.BOARD_KEYS, snap))

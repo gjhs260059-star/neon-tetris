@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NEON CYBERPUNK TETRIS v5.9.1 (Tkinter)
+NEON CYBERPUNK TETRIS v5.10.0 (Tkinter)
 ----------------------------------
 [v2 기능 그대로 유지]
   7-bag / NEXT 3개 / HOLD / 고스트 / 락 딜레이 / SRS 월킥 / 콤보 / B2B / 레벨 모드 ON·OFF
@@ -47,6 +47,8 @@ import queue
 import socket
 import random
 import datetime
+import io
+import base64
 import threading
 import subprocess
 import importlib
@@ -72,7 +74,7 @@ except ImportError:
     except Exception as e:
         print(f"[경고] Pillow 설치 실패: {e}")
 
-VERSION = "5.9.1"                # 버전 표기 (시멘틱 버저닝, 멀티플레이는 MAJOR.MINOR 가 같으면 접속 가능)
+VERSION = "5.10.0"                # 버전 표기 (시멘틱 버저닝, 멀티플레이는 MAJOR.MINOR 가 같으면 접속 가능)
 
 
 class _NullNetworkManager:
@@ -100,6 +102,12 @@ class _NullNetworkManager:
 
     def transfer_host(self, target_nick):
         return False, "통신 모듈이 없어요"
+
+    def set_share_bg(self, b64):
+        pass
+
+    def request_bg(self, target_nick):
+        pass
 
 
 # 통신 코드는 tetris_net.py 에 따로 있어요 (같은 폴더에 있어야 함)
@@ -671,6 +679,116 @@ def sanitize_rules(data):
               "puyo_div", "t2p", "p2t", "puyo_max_drop"):
         out[k] = num(data.get(k), RULE_LIMITS[k], out[k])
     return out
+
+
+# 커스텀 배경화면 옵션 및 공통 렌더링 공식 (PC · 모바일 동일)
+DEFAULT_BG_OPTS = {
+    "fit": "cover",
+    "scope": "board",
+    "pos_x": 0.5,
+    "pos_y": 0.5,
+    "zoom": 1.0,
+    "dim": 40,
+    "share_bg": False,
+    "show_opp_bg": False,
+}
+
+
+def sanitize_bg_opts(data):
+    """bg_opts 8키 타입·범위 보정 (기존 설정 파일과 100% 하위 호환)."""
+    out = dict(DEFAULT_BG_OPTS)
+    if not isinstance(data, dict):
+        return out
+    if data.get("fit") in ("cover", "contain"):
+        out["fit"] = data["fit"]
+    if data.get("scope") in ("board", "screen"):
+        out["scope"] = data["scope"]
+    for k, lo, hi in (("pos_x", 0.0, 1.0), ("pos_y", 0.0, 1.0), ("zoom", 1.0, 3.0)):
+        v = data.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+            out[k] = max(lo, min(hi, float(v)))
+    dv = data.get("dim")
+    if isinstance(dv, (int, float)) and not isinstance(dv, bool) and math.isfinite(dv):
+        out["dim"] = max(0, min(80, int(round(dv))))
+    if isinstance(data.get("share_bg"), bool):
+        out["share_bg"] = data["share_bg"]
+    if isinstance(data.get("show_opp_bg"), bool):
+        out["show_opp_bg"] = data["show_opp_bg"]
+    return out
+
+
+def compute_bg_rect(iw, ih, tw, th, opts):
+    """원본(iw, ih)을 대상(tw, th)에 그릴 (dx, dy, dw, dh) 계산 (PC·모바일 공통)."""
+    iw = max(1.0, float(iw))
+    ih = max(1.0, float(ih))
+    tw = max(1.0, float(tw))
+    th = max(1.0, float(th))
+    o = sanitize_bg_opts(opts) if not isinstance(opts, dict) else opts
+    fit = o.get("fit", "cover")
+    zoom = max(1.0, min(3.0, float(o.get("zoom", 1.0))))
+    px = max(0.0, min(1.0, float(o.get("pos_x", 0.5))))
+    py = max(0.0, min(1.0, float(o.get("pos_y", 0.5))))
+    base = max(tw / iw, th / ih) if fit == "cover" else min(tw / iw, th / ih)
+    dw = iw * base * zoom
+    dh = ih * base * zoom
+    dx = (tw - dw) * px
+    dy = (th - dh) * py
+    return dx, dy, dw, dh
+
+
+def apply_bg_drag(opts, iw, ih, tw, th, delta_x, delta_y):
+    """드래그 이동량(delta_x, delta_y)을 pos_x/pos_y에 반영 (NaN 원천 차단)."""
+    _, _, dw, dh = compute_bg_rect(iw, ih, tw, th, opts)
+    rx = tw - dw
+    ry = th - dh
+    if abs(rx) >= 1.0:
+        opts["pos_x"] = max(0.0, min(1.0, float(opts.get("pos_x", 0.5)) + delta_x / rx))
+    if abs(ry) >= 1.0:
+        opts["pos_y"] = max(0.0, min(1.0, float(opts.get("pos_y", 0.5)) + delta_y / ry))
+    return opts
+
+
+def _hex_to_rgb(hex_col, default=(15, 16, 22)):
+    try:
+        s = str(hex_col).lstrip("#")
+        if len(s) == 6:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    except Exception:
+        pass
+    return default
+
+
+def render_bg_pil(src, tw, th, opts, bg_hex="#0F1016", resample=None):
+    """Pillow 이미지 렌더링 (보드/전체 화면/미리보기/120x240 썸네일 공용)."""
+    tw = max(1, int(round(tw)))
+    th = max(1, int(round(th)))
+    o = sanitize_bg_opts(opts)
+    dx, dy, dw, dh = compute_bg_rect(src.width, src.height, tw, th, o)
+    canvas = Image.new("RGB", (tw, th), _hex_to_rgb(bg_hex))
+    rw = max(1, int(round(dw)))
+    rh = max(1, int(round(dh)))
+    rs = resample if resample is not None else RESAMPLE
+    resized = src.resize((rw, rh), rs)
+    canvas.paste(resized, (int(round(dx)), int(round(dy))))
+    dim = o["dim"]
+    if dim > 0:
+        dark = Image.new("RGB", (tw, th), (15, 16, 22))
+        canvas = Image.blend(canvas, dark, dim / 100.0)
+    return canvas
+
+
+def encode_bg_thumb(src, opts, bg_hex="#0F1016"):
+    """공유용 120x240 JPEG Base64 썸네일 생성 (최대 24KB Base64)."""
+    if not PIL_OK or src is None:
+        return ""
+    img = render_bg_pil(src, 120, 240, opts, bg_hex=bg_hex)
+    for q in (55, 42, 30):
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=q, optimize=True)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        if len(b64) <= 24576:
+            return b64
+    return ""
 
 
 def convert_attack(amount, src_kind, dst_kind, rules=None, carry=0):
@@ -3251,6 +3369,16 @@ class MenuPages:
         self.app.make_button(row, "초기화", self.app.reset_window, width=8,
                          font=self.app.F(10, True)).pack(side="right")
 
+        self.section(inner, "🖼 배경화면")
+        row = tk.Frame(inner, bg=th["C_PANEL"])
+        row.pack(fill="x", pady=3)
+        self.lbl(row, "배경 위치·확대·전체화면·상대 배경 공유", 10, anchor="w").pack(side="left")
+        self.app.make_button(
+            row, "🖼 배경 꾸미기",
+            lambda: self.app.open_page("bg_editor", self.build_bg_editor, False),
+            width=12, font=self.app.F(10, True),
+        ).pack(side="right")
+
         self.section(inner, "🎮 게임")
         self.toggle_row(inner, "레벨업 모드 (일반 모드)", lambda: self.app.level_mode, self.app.set_level_mode)
         row = tk.Frame(inner, bg=th["C_PANEL"])
@@ -3258,6 +3386,227 @@ class MenuPages:
         self.lbl(row, "조작키", 10, anchor="w").pack(side="left")
         self.app.make_button(row, "조작키 변경", self.app.open_key_settings, width=12,
                          font=self.app.F(10, True)).pack(side="right")
+
+    def build_bg_editor(self, page, from_game=False):
+        """커스텀 배경 편집기 (미리보기 드래그·줌·채우기/전체맞춤·보드/전체화면·공유·상대 배경 보기)."""
+        th = self.app.th
+        win = self.app.window
+        draft = dict(win.bg_opts)
+        state = {
+            "src": win.bg_src,
+            "path": win.bg_path,
+            "preview_src": None,
+            "photo": None,
+            "drag": None,
+            "changed_img": False,
+        }
+
+        def make_preview_src(img):
+            if img is None or not PIL_OK:
+                return None
+            im = img.copy()
+            im.thumbnail((640, 640), getattr(Image, "BILINEAR", RESAMPLE))
+            return im
+
+        state["preview_src"] = make_preview_src(state["src"])
+
+        def go_back():
+            if from_game:
+                self.app.goto_game()
+            else:
+                self.app.open_page("settings", self.build_settings)
+
+        body = self.page_header(page, "🖼 배경 꾸미기", back=go_back)
+        sf = ScrollFrame(body, th["C_PANEL"])
+        sf.pack(fill="both", expand=True)
+        inner = sf.inner
+
+        # 미리보기 영역
+        pv_box = tk.Frame(inner, bg=th["C_PANEL"])
+        pv_box.pack(pady=(4, 6))
+        pv_cv = tk.Canvas(pv_box, width=180, height=360, bg=th["C_BG"],
+                          highlightthickness=2, highlightbackground=th["C_CYAN"], cursor="fleur")
+        pv_cv.pack()
+        pv_hint = self.lbl(inner, "미리보기를 드래그해 초점을 이동하고, 마우스 휠로 확대/축소할 수 있어요.",
+                           8, fg=mix(th["C_TEXT"], th["C_PANEL"], 0.35))
+        pv_hint.pack(pady=(0, 6))
+
+        def preview_dims():
+            return (320, 200) if draft["scope"] == "screen" else (180, 360)
+
+        def render_preview():
+            tw, th_h = preview_dims()
+            pv_cv.config(width=tw, height=th_h)
+            pv_cv.delete("all")
+            psrc = state["preview_src"]
+            if psrc is None or not PIL_OK:
+                msg = "Pillow가 없어 배경을 쓸 수 없어요." if not PIL_OK else "배경 사진이 아직 없어요.\n아래 [🖼 사진 고르기]를 눌러 선택하세요."
+                pv_cv.create_text(tw / 2, th_h / 2, text=msg, fill=th["C_CYAN"],
+                                  font=self.app.F(9, True), justify="center")
+                state["photo"] = None
+                return
+            bilin = getattr(Image, "BILINEAR", RESAMPLE)
+            img = render_bg_pil(psrc, tw, th_h, draft, bg_hex=th["C_BG"], resample=bilin)
+            photo = ImageTk.PhotoImage(img)
+            state["photo"] = photo
+            pv_cv.create_image(0, 0, image=photo, anchor="nw")
+            if draft["scope"] == "screen":
+                # 보드 영역 가이드 점선 (화면 전체 배경에서 보드가 놓일 위치)
+                bh = int(th_h * 0.82)
+                bw = max(40, bh // 2)
+                bx = (tw - bw) // 2 - int(tw * 0.12)
+                by = (th_h - bh) // 2
+                pv_cv.create_rectangle(bx, by, bx + bw, by + bh,
+                                       outline=th["C_CYAN"], dash=(4, 3), width=2)
+                pv_cv.create_text(bx + bw / 2, by + 12, text="BOARD", fill=th["C_CYAN"], font=(FONT, 8, "bold"))
+
+        def on_drag_start(e):
+            state["drag"] = (e.x, e.y)
+
+        def on_drag_move(e):
+            if state["drag"] is None or state["preview_src"] is None:
+                return
+            lx, ly = state["drag"]
+            state["drag"] = (e.x, e.y)
+            tw, th_h = preview_dims()
+            psrc = state["preview_src"]
+            apply_bg_drag(draft, psrc.width, psrc.height, tw, th_h, e.x - lx, e.y - ly)
+            render_preview()
+
+        def on_drag_end(_e):
+            state["drag"] = None
+
+        def on_wheel(delta_steps):
+            if state["preview_src"] is None:
+                return
+            nz = max(1.0, min(3.0, round(draft["zoom"] + delta_steps * 0.1, 2)))
+            draft["zoom"] = nz
+            zoom_sc.set(int(round(nz * 100)))
+            render_preview()
+
+        pv_cv.bind("<ButtonPress-1>", on_drag_start)
+        pv_cv.bind("<B1-Motion>", on_drag_move)
+        pv_cv.bind("<ButtonRelease-1>", on_drag_end)
+        pv_cv.bind("<MouseWheel>", lambda e: on_wheel(1 if e.delta > 0 else -1))
+        pv_cv.bind("<Button-4>", lambda _e: on_wheel(1))
+        pv_cv.bind("<Button-5>", lambda _e: on_wheel(-1))
+
+        # 사진 선택 / 초기화 버튼
+        fbar = tk.Frame(inner, bg=th["C_PANEL"])
+        fbar.pack(fill="x", pady=(2, 6))
+
+        def pick_photo():
+            if not PIL_OK:
+                messagebox.showwarning("배경 사용 불가", "Pillow가 설치돼 있지 않아 배경을 쓸 수 없어요.")
+                return
+            path = filedialog.askopenfilename(
+                title="배경 이미지 선택",
+                filetypes=[("이미지 파일", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"),
+                           ("모든 파일", "*.*")])
+            if not path:
+                return
+            try:
+                img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+            except Exception:
+                messagebox.showwarning("불러오기 실패", "이미지를 불러올 수 없어요.")
+                return
+            state["src"] = img
+            state["path"] = path
+            state["preview_src"] = make_preview_src(img)
+            state["changed_img"] = True
+            render_preview()
+
+        def clear_photo():
+            state["src"] = None
+            state["path"] = None
+            state["preview_src"] = None
+            state["changed_img"] = True
+            render_preview()
+
+        def reset_focus():
+            draft["pos_x"] = 0.5
+            draft["pos_y"] = 0.5
+            draft["zoom"] = 1.0
+            zoom_sc.set(100)
+            render_preview()
+
+        self.app.make_button(fbar, "🖼 사진 고르기", pick_photo, width=13, font=self.app.F(9, True)).pack(side="left", padx=3)
+        self.app.make_button(fbar, "↺ 중앙 초기화", reset_focus, width=12, font=self.app.F(9, True)).pack(side="left", padx=3)
+        self.app.make_button(fbar, "배경 초기화", clear_photo, width=11, font=self.app.F(9, True)).pack(side="left", padx=3)
+
+        # 채우기 방식 & 적용 범위 토글
+        def seg_row(label, key, choices):
+            r = tk.Frame(inner, bg=th["C_PANEL"])
+            r.pack(fill="x", pady=3)
+            self.lbl(r, label, 10, anchor="w").pack(side="left")
+            btns = {}
+
+            def paint():
+                for val, b in btns.items():
+                    on = (draft[key] == val)
+                    b.config(bg=th["C_CYAN"] if on else th["C_BTN"],
+                             fg=th["C_BG"] if on else th["C_CYAN"])
+
+            for val, txt in reversed(choices):
+                def _pick(v=val):
+                    draft[key] = v
+                    paint()
+                    render_preview()
+                b = self.app.make_button(r, txt, _pick, width=10, font=self.app.F(9, True))
+                b.pack(side="right", padx=2)
+                btns[val] = b
+            paint()
+
+        seg_row("맞춤 방식", "fit", [("cover", "채우기"), ("contain", "전체 맞춤")])
+        seg_row("적용 범위", "scope", [("board", "보드만"), ("screen", "화면 전체")])
+
+        # 확대 / 어두움 슬라이더 (실시간 미리보기)
+        def make_live_slider(label, lo, hi, init_val, on_val):
+            r = tk.Frame(inner, bg=th["C_PANEL"])
+            r.pack(fill="x", pady=3)
+            self.lbl(r, label, 10, anchor="w").pack(side="left")
+            sc = tk.Scale(r, from_=lo, to=hi, orient="horizontal", length=int(200 * self.app.scale),
+                          bg=th["C_PANEL"], fg=th["C_TEXT"], troughcolor=th["C_BTN"],
+                          activebackground=th["C_CYAN"], highlightthickness=0, bd=0,
+                          font=self.app.F(8), takefocus=0,
+                          command=lambda v: on_val(int(float(v))))
+            sc.set(init_val)
+            sc.pack(side="right")
+            return sc
+
+        zoom_sc = make_live_slider("확대 (%)", 100, 300, int(round(draft["zoom"] * 100)),
+                                   lambda v: (draft.__setitem__("zoom", v / 100.0), render_preview()))
+        make_live_slider("어두움 (%)", 0, 80, int(draft["dim"]),
+                         lambda v: (draft.__setitem__("dim", v), render_preview()))
+
+        # 프라이버시 옵트인 공유/수신 토글 (항상 활성)
+        self.section(inner, "🌐 멀티플레이 배경 공유 (선택)")
+        self.toggle_row(inner, "내 배경 상대에게 공유", lambda: draft["share_bg"],
+                        lambda v: draft.__setitem__("share_bg", bool(v)))
+        self.toggle_row(inner, "👁 관전 시 상대 배경 보기", lambda: draft["show_opp_bg"],
+                        lambda v: draft.__setitem__("show_opp_bg", bool(v)))
+        self.lbl(inner, "기본값은 모두 OFF예요. 서로 켠 경우에만 120×240 썸네일을 관전 중에만 일시 표시합니다.",
+                 8, fg=mix(th["C_TEXT"], th["C_PANEL"], 0.4),
+                 wraplength=int(420 * self.app.scale), justify="left", anchor="w").pack(fill="x", pady=(2, 8))
+
+        def apply_and_exit():
+            win.bg_opts = sanitize_bg_opts(draft)
+            if state["changed_img"]:
+                win.bg_src = state["src"]
+                win.bg_path = state["path"]
+            win.rebuild_background()
+            self.app.save_settings()
+            go_back()
+            if from_game:
+                self.app.status.config(text="배경 설정을 적용했어요.")
+                self.app.draw()
+
+        abar = tk.Frame(inner, bg=th["C_PANEL"])
+        abar.pack(pady=(6, 10))
+        self.app.make_button(abar, "✔ 적용", apply_and_exit, width=12, font=self.app.F(10, True), pady=5).pack(side="left", padx=6)
+        self.app.make_button(abar, "취소", go_back, width=10, font=self.app.F(10, True), pady=5).pack(side="left", padx=6)
+
+        render_preview()
         sf.finish()
 
 
@@ -3276,14 +3625,20 @@ class WindowController:
         self.bg_src = None
         self.bg_photo = None
         self.bg_path = None
+        self.bg_opts = dict(DEFAULT_BG_OPTS)
+        self.bg_full_photo = None
+        self.bg_full_lbl = None
+        self._bg_sync_job = None
 
     def cleanup(self):
-        if self.cfg_job is not None:
-            try:
-                self.app.root.after_cancel(self.cfg_job)
-            except Exception:
-                pass
-            self.cfg_job = None
+        for attr in ("cfg_job", "_bg_sync_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.app.root.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
 
     def point_on_screen(self, px, py):
         """이 좌표가 실제 모니터 안에 있나 (다중 모니터에서 저장된 위치가 화면 밖인지 확인)"""
@@ -3365,6 +3720,10 @@ class WindowController:
         self.cfg_job = None
         self.record_geometry()
         self.fit_cell()
+        if self.bg_src is not None and self.bg_opts.get("scope") == "screen":
+            self.rebuild_background()
+            if self.app.screen == "game":
+                self.app.draw()
 
     def calc_cell(self):
         """창 크기에 맞는 블록 크기 (보드 비율은 유지하고 남는 부분은 여백)"""
@@ -3435,14 +3794,53 @@ class WindowController:
         self.app.btn_full.config(
             text="창 모드" if self.fullscreen else "⛶ 전체화면")
 
+    def _ensure_full_lbl(self):
+        if self.bg_full_lbl is None or not self.bg_full_lbl.winfo_exists():
+            self.bg_full_lbl = tk.Label(self.app.root, bd=0, highlightthickness=0, takefocus=0)
+        return self.bg_full_lbl
+
+    def _hide_full_bg(self):
+        self.bg_full_photo = None
+        if self.bg_full_lbl is not None:
+            try:
+                self.bg_full_lbl.place_forget()
+            except Exception:
+                pass
+
+    def schedule_bg_sync(self):
+        if self._bg_sync_job is not None:
+            try:
+                self.app.root.after_cancel(self._bg_sync_job)
+            except Exception:
+                pass
+        self._bg_sync_job = self.app.root.after(50, self._run_bg_sync)
+
+    def _run_bg_sync(self):
+        self._bg_sync_job = None
+        if self.bg_src is not None and self.bg_opts.get("scope") == "screen":
+            self.rebuild_background()
+            if self.app.screen == "game":
+                self.app.draw()
+
+    def sync_share_bg(self):
+        if PIL_OK and self.bg_src is not None and self.bg_opts.get("share_bg"):
+            b64 = encode_bg_thumb(self.bg_src, self.bg_opts, self.app.th["C_BG"])
+            self.app.net.set_share_bg(b64)
+        else:
+            self.app.net.set_share_bg("")
+
     def load_background(self, path, silent=False):
         if not PIL_OK:
             if not silent:
                 self.app.status.config(text="Pillow 설치 실패로 배경을 쓸 수 없어요.")
             return False
         try:
-            self.bg_src = Image.open(path).convert("RGB")
+            self.bg_src = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
         except Exception:
+            self.bg_src = None
+            self.bg_photo = None
+            self._hide_full_bg()
+            self.app.net.set_share_bg("")
             if not silent:
                 self.app.status.config(text="이미지를 불러올 수 없어요.")
             return False
@@ -3451,14 +3849,47 @@ class WindowController:
         return True
 
     def rebuild_background(self):
-        """원본 이미지를 현재 캔버스 크기에 맞춰 다시 생성"""
+        """원본 이미지를 현재 캔버스/창 크기와 bg_opts 에 맞춰 다시 생성"""
         if self.bg_src is None or not PIL_OK:
             self.bg_photo = None
+            self._hide_full_bg()
+            self.app.net.set_share_bg("")
             return
-        size = (WIDTH * self.app.cell, HEIGHT * self.app.cell)
-        img = ImageOps.fit(self.bg_src, size, RESAMPLE)
-        dark = Image.new("RGB", size, (15, 16, 22))
-        self.bg_photo = ImageTk.PhotoImage(Image.blend(img, dark, 0.4))
+        opts = sanitize_bg_opts(self.bg_opts)
+        self.bg_opts = opts
+        bg_hex = self.app.th["C_BG"]
+        bw, bh = WIDTH * self.app.cell, HEIGHT * self.app.cell
+        if opts["scope"] == "screen":
+            rw = max(self.app.min_w, self.app.root.winfo_width())
+            rh = max(self.app.min_h, self.app.root.winfo_height())
+            full_img = render_bg_pil(self.bg_src, rw, rh, opts, bg_hex=bg_hex)
+            lbl = self._ensure_full_lbl()
+            self.bg_full_photo = ImageTk.PhotoImage(full_img)
+            lbl.config(image=self.bg_full_photo)
+            lbl.place(x=0, y=0, relwidth=1, relheight=1)
+            lbl.lower()
+            if self.app.screen == "game" and self.app.canvas.winfo_ismapped():
+                try:
+                    bx = self.app.canvas.winfo_rootx() - self.app.root.winfo_rootx()
+                    by = self.app.canvas.winfo_rooty() - self.app.root.winfo_rooty()
+                    x1 = max(0, min(rw - 1, bx))
+                    y1 = max(0, min(rh - 1, by))
+                    x2 = max(x1 + 1, min(rw, bx + bw))
+                    y2 = max(y1 + 1, min(rh, by + bh))
+                    cropped = full_img.crop((x1, y1, x2, y2))
+                    if cropped.size != (bw, bh):
+                        base_b = Image.new("RGB", (bw, bh), _hex_to_rgb(bg_hex))
+                        base_b.paste(cropped, (max(0, x1 - bx), max(0, y1 - by)))
+                        cropped = base_b
+                    self.bg_photo = ImageTk.PhotoImage(cropped)
+                except Exception:
+                    self.bg_photo = ImageTk.PhotoImage(render_bg_pil(self.bg_src, bw, bh, opts, bg_hex=bg_hex))
+            else:
+                self.bg_photo = ImageTk.PhotoImage(render_bg_pil(self.bg_src, bw, bh, opts, bg_hex=bg_hex))
+        else:
+            self._hide_full_bg()
+            self.bg_photo = ImageTk.PhotoImage(render_bg_pil(self.bg_src, bw, bh, opts, bg_hex=bg_hex))
+        self.sync_share_bg()
 
     def change_background(self):
         if not PIL_OK:
@@ -3478,11 +3909,15 @@ class WindowController:
             self.app.status.config(text="배경화면을 적용했어요.")
             self.app.save_settings()
             self.app.draw()
+            if not self.app.in_match():
+                self.app.open_page("bg_editor", self.app.menu.build_bg_editor, True)
 
     def reset_background(self):
         self.bg_src = None
         self.bg_photo = None
         self.bg_path = None
+        self._hide_full_bg()
+        self.app.net.set_share_bg("")
         self.app.save_settings()
         self.app.status.config(text="기본 배경으로 되돌렸어요.")
         self.app.draw()
@@ -3534,6 +3969,61 @@ class MultiplayerController:
         self.puyo_last_score = 0
         self.puyo_last_chain = 0
         self.chat_log = []              # [(nick, text, emote), ...] 최근 40줄
+        self.spec_bg_pil = {}           # {nick: PIL.Image} RAM 전용 상대 배경 캐시
+        self.spec_bg_photos = {}        # {(nick, bw, bh, dim): PhotoImage} GC 방지 강참조 캐시
+        self.spec_bg_requested = set()  # 이번 판 BG_REQ 발송 완료한 닉네임
+
+    def clear_spec_bg(self):
+        self.spec_bg_pil.clear()
+        self.spec_bg_photos.clear()
+        self.spec_bg_requested.clear()
+
+    def _get_spec_bg_photo(self, nick, bw, bh, dim=False):
+        if not (PIL_OK and nick and self.app.window.bg_opts.get("show_opp_bg")):
+            return None
+        pil = self.spec_bg_pil.get(nick)
+        if pil is None:
+            return None
+        bw = max(1, int(bw))
+        bh = max(1, int(bh))
+        key = (nick, bw, bh, bool(dim))
+        photo = self.spec_bg_photos.get(key)
+        if photo is None:
+            img = pil.resize((bw, bh), RESAMPLE)
+            if dim:
+                dark = Image.new("RGB", (bw, bh), (8, 8, 20))
+                img = Image.blend(img, dark, 0.55)
+            photo = ImageTk.PhotoImage(img)
+            self.spec_bg_photos[key] = photo
+        return photo
+
+    def on_bg_event(self, ev):
+        """상대 배경 썸네일 수신 (RAM 전용, 256x512 이하 JPEG 검증)."""
+        if not (PIL_OK and self.net_in_match and self.app.window.bg_opts.get("show_opp_bg")):
+            return
+        nick = str(ev.get("id", ""))[:20]
+        if not nick or nick == self.app.net.nickname or nick in self.spec_bg_pil:
+            return
+        b64 = ev.get("img", "")
+        if not isinstance(b64, str) or not (4 <= len(b64) <= 24576):
+            return
+        try:
+            raw = base64.b64decode(b64, validate=True)
+            if len(raw) < 4 or raw[0] != 0xFF or raw[1] != 0xD8:
+                return
+            img = Image.open(io.BytesIO(raw))
+            if img.size[0] > 256 or img.size[1] > 512:
+                return
+            self.spec_bg_pil[nick] = img.convert("RGB")
+        except Exception:
+            return
+        if nick == self.spec_target:
+            if self.spec_active():
+                self.request_spec_draw()
+            elif self.puyo_view is not None and self.puyo_view.alive and self.app.screen == "puyo_versus":
+                self.puyo_view.refresh_opponent()
+            else:
+                self.draw_spec()
 
     def cleanup(self):
         for attr in ("net_job", "board_job", "spec_draw_job"):
@@ -3622,6 +4112,8 @@ class MultiplayerController:
                 self.refresh_waiting()
         elif k == "CHAT":
             self.on_chat_event(ev)
+        elif k == "BG":
+            self.on_bg_event(ev)
         elif k == "START":
             flash_window(self.app.root)
             self.app.play("levelup")
@@ -4418,9 +4910,11 @@ class MultiplayerController:
         self.net_in_match = True
         self.spec_target = None
         self.spec_data = None
+        self.clear_spec_bg()
         self.last_snap = None
         self.spectator = False
         self.spec_boards = {}
+        self.clear_spec_bg()
         self.elim_rank = {}
         self.spec_view = "grid"
         self.spec_page = 0
@@ -4538,7 +5032,11 @@ class MultiplayerController:
         c2 = max(4, min(w // bw_c, h // bh_c))
         ox = (w - bw_c * c2) // 2
         oy = (h - bh_c * c2) // 2
-        self.paint_snapshot(cv, d, ox, oy, c2, th, dim=(nick in self.dead_ids))
+        dim = (nick in self.dead_ids)
+        bg_ph = self._get_spec_bg_photo(nick, bw_c * c2, bh_c * c2, dim=dim)
+        if bg_ph is not None:
+            cv.create_image(ox, oy, image=bg_ph, anchor="nw")
+        self.paint_snapshot(cv, d, ox, oy, c2, th, dim=dim)
 
     def alive_others(self):
         me = self.app.net.nickname
@@ -4651,12 +5149,12 @@ class MultiplayerController:
         th, cv, c = self.app.th, self.app.spec_cv, self.spec_cell()
         cv.delete("all")
         self.app.spec_title.config(text=f"👁 {self.spec_target or '상대 화면'}")
-        for i in range(1, WIDTH):
-            cv.create_line(i * c, 0, i * c, HEIGHT * c, fill=th["C_GRID"])
-        for j in range(1, HEIGHT):
-            cv.create_line(0, j * c, WIDTH * c, j * c, fill=th["C_GRID"])
         d = self.spec_data
         if not d:
+            for i in range(1, WIDTH):
+                cv.create_line(i * c, 0, i * c, HEIGHT * c, fill=th["C_GRID"])
+            for j in range(1, HEIGHT):
+                cv.create_line(0, j * c, WIDTH * c, j * c, fill=th["C_GRID"])
             cv.create_text(WIDTH * c / 2, HEIGHT * c / 2, text="대기 중...",
                            fill=th["C_CYAN"], font=(FONT, 10, "bold"))
             self.app.spec_info.config(text="")
@@ -4665,12 +5163,27 @@ class MultiplayerController:
             c2 = max(4, min((WIDTH * c) // PUYO_W, (HEIGHT * c) // PUYO_VISIBLE_H))
             ox = (WIDTH * c - PUYO_W * c2) // 2
             oy = (HEIGHT * c - PUYO_VISIBLE_H * c2) // 2
-            cv.delete("all")
             cv.create_rectangle(ox - 1, oy - 1, ox + PUYO_W * c2 + 1, oy + PUYO_VISIBLE_H * c2 + 1,
                                 outline=th["C_CYAN"], fill=th["C_BG"])
+            bg_ph = self._get_spec_bg_photo(self.spec_target, PUYO_W * c2, PUYO_VISIBLE_H * c2)
+            if bg_ph is not None:
+                cv.create_image(ox, oy, image=bg_ph, anchor="nw")
+            gcol = th.get("C_GRID_IMG", th["C_GRID"]) if bg_ph else th["C_GRID"]
+            for i in range(1, PUYO_W):
+                cv.create_line(ox + i * c2, oy, ox + i * c2, oy + PUYO_VISIBLE_H * c2, fill=gcol)
+            for j in range(1, PUYO_VISIBLE_H):
+                cv.create_line(ox, oy + j * c2, ox + PUYO_W * c2, oy + j * c2, fill=gcol)
             self.paint_snapshot(cv, d, ox, oy, c2, th)
             self.app.spec_info.config(text=f"SCORE {d['sc']:,}  |  PUYO {d['ln']}  |  ⚠{d['inc']}")
         else:
+            bg_ph = self._get_spec_bg_photo(self.spec_target, WIDTH * c, HEIGHT * c)
+            if bg_ph is not None:
+                cv.create_image(0, 0, image=bg_ph, anchor="nw")
+            gcol = th.get("C_GRID_IMG", th["C_GRID"]) if bg_ph else th["C_GRID"]
+            for i in range(1, WIDTH):
+                cv.create_line(i * c, 0, i * c, HEIGHT * c, fill=gcol)
+            for j in range(1, HEIGHT):
+                cv.create_line(0, j * c, WIDTH * c, j * c, fill=gcol)
             self.paint_snapshot(cv, d, 0, 0, c, th)
             n = max(0, min(d["inc"], HEIGHT))
             if n:
@@ -4727,6 +5240,7 @@ class MultiplayerController:
         self.spectator = True
         self.spec_target = None
         self.spec_data = None
+        self.clear_spec_bg()
         self.spec_boards = {}
         self.spec_view, self.spec_page = "grid", 0
         self._rank_shown = None
@@ -4770,6 +5284,11 @@ class MultiplayerController:
             targets = self.grid_page_ids()
         else:
             targets = [self.spec_target] if self.spec_target else []
+            if (PIL_OK and not self.app.ai_vs.active and self.net_in_match
+                    and self.app.window.bg_opts.get("show_opp_bg")
+                    and self.spec_target and self.spec_target not in self.spec_bg_requested):
+                self.spec_bg_requested.add(self.spec_target)
+                self.app.net.request_bg(self.spec_target)
         self.app.net.set_watch(targets)
 
     def toggle_spec_view(self):
@@ -5004,10 +5523,14 @@ class MultiplayerController:
             cap += f"   SCORE {d['sc']:,}  {'PUYO' if is_p else 'LINES'} {d['ln']}"
         cv.create_text(W / 2, top + lh / 2, text=cap, fill=th["C_CYAN"],
                        font=(FONT, max(8, int(c * 0.34)), "bold"))
+        bg_ph = self._get_spec_bg_photo(nick, bw, bh, dim=dead)
+        if bg_ph is not None:
+            cv.create_image(ox, oy, image=bg_ph, anchor="nw")
+        gcol = th.get("C_GRID_IMG", th["C_GRID"]) if bg_ph else th["C_GRID"]
         for i in range(1, bw_n):
-            cv.create_line(ox + i * c2, oy, ox + i * c2, oy + bh, fill=th["C_GRID"])
+            cv.create_line(ox + i * c2, oy, ox + i * c2, oy + bh, fill=gcol)
         for j in range(1, bh_n):
-            cv.create_line(ox, oy + j * c2, ox + bw, oy + j * c2, fill=th["C_GRID"])
+            cv.create_line(ox, oy + j * c2, ox + bw, oy + j * c2, fill=gcol)
         cv.create_rectangle(ox - 1, oy - 1, ox + bw + 1, oy + bh + 1, outline=th["C_CYAN"])
         if d:
             self.paint_snapshot(cv, d, ox, oy, c2, th, dim=dead)
@@ -5166,10 +5689,12 @@ class MultiplayerController:
         self.puyo_view = None
         self.spectator = False
         self.net_in_match = False
+        self.clear_spec_bg()
         if self.board_job is not None:
             self.app.root.after_cancel(self.board_job)
             self.board_job = None
         self.chat_log = []
+        self.clear_spec_bg()
         self.app.ai_vs.cleanup()
         self.app.ai_vs.last_match = False
         self.app.net.leave()
@@ -5326,6 +5851,7 @@ class Tetris:
         path = data.get("bg_path")
         if isinstance(path, str) and os.path.isfile(path):
             self.window.bg_path = path
+        self.window.bg_opts = sanitize_bg_opts(data.get("bg_opts"))
 
         if data.get("theme") in THEMES or data.get("theme") == CUSTOM_NAME:
             self.theme_name = data["theme"]
@@ -5368,6 +5894,7 @@ class Tetris:
             "level_mode": self.level_mode,
             "sound": self.sound_pref,
             "bg_path": self.window.bg_path,
+            "bg_opts": self.window.bg_opts,
             "theme": self.theme_name,
             "custom_theme": self.custom_theme,
             "fx_particles": self.fx_particles,
@@ -5707,6 +6234,11 @@ class Tetris:
         self.update_mode_widgets()
         if was_shown:
             self.container.pack(expand=True)
+        if self.window.bg_full_lbl is not None and self.window.bg_full_photo is not None:
+            try:
+                self.window.bg_full_lbl.lower()
+            except Exception:
+                pass
 
     # ======================================================
     # 창 크기 / 위치 기억 + 자유 크기 조절 (v5.4)
@@ -5752,7 +6284,7 @@ class Tetris:
 
 
 
-    STATEFUL_PAGES = ("replay_view", "calib", "lobby", "waiting", "puyo", "puyo_versus")
+    STATEFUL_PAGES = ("replay_view", "calib", "lobby", "waiting", "puyo", "puyo_versus", "bg_editor")
 
 
 
@@ -5766,6 +6298,7 @@ class Tetris:
         self.hold_canvas.config(width=5 * self.mbs, height=4 * self.mbs)
         sc = self.spec_cell()
         self.spec_cv.config(width=WIDTH * sc, height=HEIGHT * sc)
+        self.multi.spec_bg_photos.clear()
         self.rebuild_background()
         if redraw:
             self.draw()
@@ -5829,6 +6362,8 @@ class Tetris:
         self.draw()
         self.draw_next()
         self.draw_hold()
+        if self.window.bg_src is not None and self.window.bg_opts.get("scope") == "screen":
+            self.window.schedule_bg_sync()
 
     def open_page(self, name, builder, *args):
         """게임 화면 대신 페이지(메뉴/통계/설정 등)를 보여준다"""
@@ -6046,6 +6581,8 @@ class Tetris:
         self.draw()
         self.draw_next()
         self.draw_hold()
+        if self.window.bg_src is not None and self.window.bg_opts.get("scope") == "screen":
+            self.window.schedule_bg_sync()
         if self.screen == "game":
             self.audio.set_track("game")
 
